@@ -9,7 +9,7 @@ Status: 🔴 P0 blocking · 🟠 P1 · 🟡 P2 · 🟢 P3 · ✅ done · 💬 op
 | REL-2 | 🟡 | Try `/brief`, `/triage`, `/reply` in a real session (hook prompt already verified, see V1-5) | S |
 | REL-3 | 🟡 | Install `.mcpb` 1.1.0 in Claude Desktop once (1.0.0 installed) | S |
 | REL-4 | 🟡 | Smoke-test on a second Windows PC (no PowerShell 7, ideally Exchange/Microsoft 365 account) | S |
-| REL-5 | 💬 | Anthropic directory: portal validation (2026-11-26, main @ 90f194b) blocks non-Verified orgs from local MCP servers, command hooks and scripts, i.e. the whole plugin. Needs "Request verified" (Help and appeals; paid plan + proven domain, Anthropic decides). Even when Verified: hook must never print allow, drop `engines`, run a script file instead of inline `-Command`, shorten long text in `outlook-mcp.ps1`, trim `allowed-tools` in commands, check 2 "credential from the user's machine" findings | M |
+| REL-5 | 💬 | Anthropic directory: non-Verified orgs may not ship local MCP servers, command hooks, `.ps1` files or `allowed-tools` beyond Read/Grep/Glob/LS, i.e. the whole plugin. Owner: request "Verified" (claude.ai/directory/manage > Help and appeals > Request verified; paid plan + proven domain, Anthropic decides), then re-validate `plugins/outlook-local` on main and submit | S |
 | REL-6 | 🟡 | Announce: r/ClaudeAI, Claude Discord, community marketplace lists (with a short demo GIF) | S |
 
 ## Open questions / not verified
@@ -34,6 +34,7 @@ Status: 🔴 P0 blocking · 🟠 P1 · 🟡 P2 · 🟢 P3 · ✅ done · 💬 op
 
 | ID | Item | Evidence |
 |---|---|---|
+| R-4 | Directory-ready v1.2.0: server and hook start with `powershell.exe -File ${CLAUDE_PLUGIN_ROOT}/...` (gen-launch launcher removed; WSL now needs a Linux-side project), `engines` dropped, hook text without allow/approve or backslash escapes, server lines <= 200 chars, env reads through one helper. Tests: protocol 332/332 Windows and WSL, live 128/128 | v1.2.0 |
 | REL-1 | Public repo `SerkanGezici/outlook-local` (one clean commit, noreply author); old history kept private in `outlook-local-dev` | 90f194b |
 | REL-3a | GitHub release v1.1.0 with `outlook-local-1.1.0.mcpb` | release v1.1.0 |
 | V1-1 | v1.0 core: plugin packaging, send hook, settings folder (kill switch + read-only), tool annotations, `search_contacts`, `strip_quoted`, `/brief`, `outlook-doctor`, portable tests, CI | f329341 |

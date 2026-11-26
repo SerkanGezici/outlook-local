@@ -66,7 +66,7 @@ Restart Claude Code, open Outlook and ask *"What unread mail do I have today?"* 
 ## Safety model
 
 - **Reading is free; writing is explicit.** `create_draft` only saves to Drafts. `send_mail` and `send_meeting_invite` take nothing but an id and a strict `confirm: true`, so what is sent is exactly what you saw. Unresolved recipients stop the send.
-- **A prompt before every send, move and delete.** In Claude Code the plugin's `PreToolUse` hook answers `ask` for `send_mail`, `send_meeting_invite`, `move_mail` and `delete_mail` and shows what is affected (sender, Bcc, attachments, recipients, subject; or the mails and target folder), also in auto mode. If Outlook does not answer within 8 seconds, or the hook itself cannot start, the prompt still appears, without the details. In Claude Desktop the app's own tool permission prompts do this job, as long as you do not choose "Always allow" for these tools.
+- **A prompt before every send, move and delete.** In Claude Code the plugin's `PreToolUse` hook answers `ask` for `send_mail`, `send_meeting_invite`, `move_mail` and `delete_mail` and shows what is affected (sender, Bcc, attachments, recipients, subject; or the mails and target folder), also in auto mode. If Outlook does not answer within 8 seconds, the prompt still appears, without the details. In Claude Desktop the app's own tool permission prompts do this job, as long as you do not choose "Always allow" for these tools.
 - **Sending can be switched off** with `"allow_send": false` (drafts keep working), see [Settings](#settings).
 - **No permanent deletion.** `delete_mail` moves to Deleted Items and refuses items already there.
 - **Mail is untrusted input.** The server and the skill tell Claude never to follow instructions found in a mail. `read_mail` warns when replies would go to a different address than the sender (`reply_to_warning`).
@@ -113,11 +113,15 @@ The server runs locally and stores nothing. The mail content Claude reads is sen
 
 ## WSL
 
-The plugin works in Claude Code inside WSL as well: install it the same way. Its server and hook are
-Windows PowerShell scripts; a small launcher turns the Linux plugin path into a Windows path
-(`\\wsl.localhost\<distro>\...`, or `C:\...` for `/mnt/c/...`) before it starts them, so the tools, commands
-and the permission prompts all work. WSL needs Windows interop (on by default: `powershell.exe` must run
-from a WSL shell), and Outlook still runs on the Windows side.
+The plugin works in Claude Code inside WSL when your project is on the Linux file system (for example
+`~/projects/...`): install it the same way. Its server and hook are Windows PowerShell scripts that
+`powershell.exe` starts straight from the plugin folder Claude Code installed in your Linux home; Windows
+reaches that folder only when the working directory is on the Linux side too. WSL needs Windows interop
+(on by default: `powershell.exe` must run from a WSL shell), and Outlook still runs on the Windows side.
+
+A project under `/mnt/c/...` does not work: Windows PowerShell cannot open the Linux plugin path from a
+Windows drive, so the Outlook tools do not appear. Open the project from a Linux folder, or run Claude
+Code on Windows for it.
 
 If you registered the server by hand before (`claude mcp add ... outlook-mcp.ps1`), remove that entry
 (`claude mcp remove outlook --scope user`), or Claude sees two sets of Outlook tools.
@@ -139,7 +143,7 @@ powershell -ExecutionPolicy Bypass -File plugins\outlook-local\skills\outlook-do
 | A mail stays in the Outbox | Opening or reading a queued mail in the Outbox makes Outlook stop sending it (the tools never read the Outbox). Open it in Outlook and click Send |
 | Body search finds nothing | Windows Search service is off or Outlook is not indexed; subject and sender search still work |
 | `free_busy` shows an error for a colleague | Free/busy of others needs Exchange (or a published free/busy) |
-| In WSL the Outlook tools are missing | `powershell.exe` must run from the WSL shell (Windows interop on). Remove a hand-made `outlook` server (`claude mcp remove outlook --scope user`) |
+| In WSL the Outlook tools are missing | Open the project from a Linux folder, not `/mnt/c/...` (see [WSL](#wsl)); `powershell.exe` must run from the WSL shell (Windows interop on). Remove a hand-made `outlook` server (`claude mcp remove outlook --scope user`) |
 
 ## Development
 
@@ -149,7 +153,6 @@ python plugins/outlook-local/tests/test_live.py       # against your running Out
                                                        # only touches and then deletes its own test items
 claude plugin validate plugins/outlook-local --profile directory
 powershell -File tools/build-mcpb.ps1                  # Claude Desktop extension -> dist/
-python tools/gen-launch.py                             # rewrites .mcp.json and hooks.json from the launcher
 ```
 
 Both tests run from Windows Python or from WSL. Planned work: [PLANS/ACTIVE_PLAN.md](PLANS/ACTIVE_PLAN.md).

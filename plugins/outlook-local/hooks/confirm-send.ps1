@@ -1,9 +1,9 @@
 #Requires -Version 5.1
 <#
   PreToolUse hook for send_mail, send_meeting_invite, move_mail and delete_mail: always answers
-  "ask", so the user approves each of these calls in the permission prompt, also in auto mode.
+  "ask", so the user confirms each of these calls in the permission prompt, also in auto mode.
   It names what is about to happen (sender, Bcc, attachments, recipients, subject, ...) when Outlook
-  answers within a few seconds; otherwise it still answers "ask". It never allows or blocks by itself.
+  answers within a few seconds; otherwise it still answers "ask". It never decides on its own.
   The Outlook lookup runs in a separate runspace with a time limit: a modal dialog in Outlook must
   not keep the hook from answering before Claude Code's hook timeout.
   Keep this file ASCII (Windows PowerShell reads it in the ANSI code page).
@@ -100,8 +100,12 @@ $out = @{
 }
 $json = ConvertTo-Json -InputObject $out -Depth 5 -Compress
 # ASCII-only JSON: the console code page (e.g. 857 on a Turkish system) must not mangle a subject.
-$json = [regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
-[Console]::Out.Write($json)
+$ascii = New-Object System.Text.StringBuilder
+foreach ($ch in $json.ToCharArray()) {
+    if ([int]$ch -lt 128) { [void]$ascii.Append($ch) }
+    else { [void]$ascii.Append([char]92).Append('u').Append(([int]$ch).ToString('x4')) }
+}
+[Console]::Out.Write($ascii.ToString())
 [Console]::Out.Flush()
 # Exit even if the lookup runspace is still stuck in a COM call.
 [Environment]::Exit(0)

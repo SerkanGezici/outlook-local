@@ -95,27 +95,31 @@ def run_library(shell, script, data=None, env=None):
 def launch_command(kind, shell, root=None):
     """The command Claude Code runs for the server ("mcp") or the hook ("hook"), as the plugin declares it.
 
-    ${CLAUDE_PLUGIN_ROOT} becomes the plugin folder the way Claude Code sees it: a Windows path on
-    Windows, a Linux path in WSL (so the launcher's WSL branch runs too). `root` overrides it.
+    ${CLAUDE_PLUGIN_ROOT} becomes the plugin folder the way Claude Code sees it. In WSL a folder under
+    /mnt/<drive> is passed as its Windows path (this repository lives there; Claude Code in WSL runs
+    the plugin from its cache in the Linux home); a Linux folder stays a Linux path and is started
+    from a Linux working directory (launch_cwd), as Claude Code does in a WSL project.
     """
     if kind == "mcp":
         spec = json.loads((ROOT / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["outlook"]
     else:
         spec = json.loads((ROOT / "hooks" / "hooks.json").read_text(encoding="utf-8"))["hooks"]["PreToolUse"][0]["hooks"][0]
     plugin_root = str(root or ROOT)
-    args = [a.replace("${CLAUDE_PLUGIN_ROOT}", plugin_root) for a in spec["args"]]
-    if kind == "mcp":
-        # Claude Code expands ${VAR:-default} in .mcp.json. In the hook it stays literal: the launcher's
-        # fallback (current directory, then wsl.exe) is what runs there.
-        args = [a.replace("${WSL_DISTRO_NAME:-}", os.environ.get("WSL_DISTRO_NAME", "")) for a in args]
-    return [shell] + args
+    if ON_WSL and plugin_root.startswith("/mnt/"):
+        plugin_root = win_path(plugin_root)
+    return [shell] + [a.replace("${CLAUDE_PLUGIN_ROOT}", plugin_root) for a in spec["args"]]
+
+
+def launch_cwd(root=None):
+    """Working directory for launch_command: a Linux folder in WSL, where a Linux plugin path resolves."""
+    return "/tmp" if ON_WSL else None
 
 
 class Client:
     def __init__(self, shell=None, env=None, root=None):
         self.shell = shell or shells()[0]
         self.proc = subprocess.Popen(
-            launch_command("mcp", self.shell, root),
+            launch_command("mcp", self.shell, root), cwd=launch_cwd(root),
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=sys.stderr,
             text=True, encoding="utf-8", bufsize=1, env=env)
         self.next_id = 0
