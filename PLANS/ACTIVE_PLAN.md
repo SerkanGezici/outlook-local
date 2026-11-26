@@ -9,7 +9,7 @@ Status: 🔴 P0 blocking · 🟠 P1 · 🟡 P2 · 🟢 P3 · ✅ done · 💬 op
 | REL-2 | 🟡 | Try `/brief`, `/triage`, `/reply` in a real session (hook prompt already verified, see V1-5) | S |
 | REL-3 | 🟡 | Install `.mcpb` 1.1.0 in Claude Desktop once (1.0.0 installed) | S |
 | REL-4 | 🟡 | Smoke-test on a second Windows PC (no PowerShell 7, ideally Exchange/Microsoft 365 account) | S |
-| REL-5 | 💬 | Anthropic directory: non-Verified orgs may not ship local MCP servers, command hooks, `.ps1` files or `allowed-tools` beyond Read/Grep/Glob/LS, i.e. the whole plugin. Owner: request "Verified" (claude.ai/directory/manage > Help and appeals > Request verified; paid plan + proven domain, Anthropic decides), then re-validate `plugins/outlook-local` on main and submit | S |
+| REL-5 | 💬 | Anthropic directory (portal re-validation on main @ b74601a: 6 blocking, 8 refused, 2 warnings, down from 12/9/3). All that is left comes from two rules: non-Verified orgs may not ship local MCP servers, command hooks, `.ps1` files or `allowed-tools` beyond Read/Grep/Glob/LS; and the validator does not read PowerShell scripts, so registry, credential and "hook can approve" findings stay for a human reviewer. Owner: request "Verified" (claude.ai/directory/manage > Help and appeals > Request verified; paid plan + proven domain), then re-validate `plugins/outlook-local` and submit with an appeal note for the PowerShell findings | S |
 | REL-6 | 🟡 | Announce: r/ClaudeAI, Claude Discord, community marketplace lists (with a short demo GIF) | S |
 
 ## Open questions / not verified
