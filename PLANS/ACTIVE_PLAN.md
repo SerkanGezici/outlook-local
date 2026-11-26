@@ -6,11 +6,10 @@ Status: 🔴 P0 blocking · 🟠 P1 · 🟡 P2 · 🟢 P3 · ✅ done · 💬 op
 
 | ID | Status | Item | Effort |
 |---|---|---|---|
-| REL-1 | 🟠 | Owner: make the repo public | S |
 | REL-2 | 🟡 | Try `/brief`, `/triage`, `/reply` in a real session (hook prompt already verified, see V1-5) | S |
-| REL-3 | 🟠 | Create GitHub release v1.1.0 with `dist/outlook-local-1.1.0.mcpb` (CI also uploads it as an artifact); install it in Claude Desktop once | S |
+| REL-3 | 🟡 | Install `.mcpb` 1.1.0 in Claude Desktop once (1.0.0 installed) | S |
 | REL-4 | 🟡 | Smoke-test on a second Windows PC (no PowerShell 7, ideally Exchange/Microsoft 365 account) | S |
-| REL-5 | 🟡 | Submit to the Anthropic plugin directory (`claude plugin validate --profile directory` is clean) | S |
+| REL-5 | 💬 | Anthropic directory: portal validation (2026-11-26, main @ 90f194b) blocks non-Verified orgs from local MCP servers, command hooks and scripts, i.e. the whole plugin. Needs "Request verified" (Help and appeals; paid plan + proven domain, Anthropic decides). Even when Verified: hook must never print allow, drop `engines`, run a script file instead of inline `-Command`, shorten long text in `outlook-mcp.ps1`, trim `allowed-tools` in commands, check 2 "credential from the user's machine" findings | M |
 | REL-6 | 🟡 | Announce: r/ClaudeAI, Claude Discord, community marketplace lists (with a short demo GIF) | S |
 
 ## Open questions / not verified
@@ -35,6 +34,8 @@ Status: 🔴 P0 blocking · 🟠 P1 · 🟡 P2 · 🟢 P3 · ✅ done · 💬 op
 
 | ID | Item | Evidence |
 |---|---|---|
+| REL-1 | Public repo `SerkanGezici/outlook-local` (one clean commit, noreply author); old history kept private in `outlook-local-dev` | 90f194b |
+| REL-3a | GitHub release v1.1.0 with `outlook-local-1.1.0.mcpb` | release v1.1.0 |
 | V1-1 | v1.0 core: plugin packaging, send hook, settings folder (kill switch + read-only), tool annotations, `search_contacts`, `strip_quoted`, `/brief`, `outlook-doctor`, portable tests, CI | f329341 |
 | V1-2 | Review fixes: hook time limit, session-aware Outlook check, strict config (unknown key = read-only), `strip_quoted` forwards and header detection, EX addresses, `list_changed` | 2d9882f |
 | V1-3 | Review round 2: exact (ordinal) argument keys and tool names, unknown arguments refused, already-sent and recurring meetings refused, move to Outbox/Drafts refused, `strip_quoted` needs a Subject line and only cuts a quoted tail | review-fixes commit |
