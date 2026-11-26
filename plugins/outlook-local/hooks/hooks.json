@@ -1,0 +1,25 @@
+{
+  "description": "Ask the user before every Outlook send, meeting invitation, move and delete, naming what is affected.",
+  "hooks": {
+    "PreToolUse": [
+      {
+        "matcher": "mcp__.*outlook.*__(send_mail|send_meeting_invite|move_mail|delete_mail)",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "powershell.exe",
+            "args": [
+              "-NoProfile",
+              "-NonInteractive",
+              "-ExecutionPolicy",
+              "Bypass",
+              "-Command",
+              "$ErrorActionPreference = 'Stop'\nfunction Find-WslRoot($names, $path) {\n  foreach ($d in ($names | ForEach-Object { \"$_\".Trim() } | Where-Object { $_ -match '^[A-Za-z0-9._-]+$' } | Select-Object -Unique)) {\n    foreach ($share in '\\\\wsl.localhost\\', '\\\\wsl$\\') {\n      $p = $share + $d + $path.Replace('/', '\\')\n      if (Test-Path -LiteralPath $p) { return $p }\n    }\n  }\n  return $null\n}\ntry {\n$root = @'\n${CLAUDE_PLUGIN_ROOT}\n'@\n$hint = @'\n${WSL_DISTRO_NAME:-}\n'@\n  if ($root -match '^/mnt/([a-zA-Z])(/.*)?$') {\n    $root = $Matches[1] + ':' + ($Matches[2] + '/').Replace('/', '\\')\n  } elseif ($root.StartsWith('/')) {\n    $names = @($hint)\n    $cd = [Environment]::CurrentDirectory\n    if ($cd.StartsWith('\\\\wsl')) { $names += $cd.Split('\\')[3] }\n    $hit = Find-WslRoot $names $root\n    if (-not $hit) { $hit = Find-WslRoot (@(wsl.exe -l -q) -replace \"`0\", '') $root }\n    if (-not $hit) { throw ('cannot open ' + $root + ' from Windows (WSL)') }\n    $root = $hit\n  }\n  $script = Join-Path $root 'hooks\\confirm-send.ps1'\n  if (-not (Test-Path -LiteralPath $script)) { throw ('missing ' + $script) }\n} catch {\n  $why = (\"$_\" -replace '[^A-Za-z0-9 .,:/_()-]', ' ')\n  [Console]::Out.Write('{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"ask\",\"permissionDecisionReason\":\"outlook-local could not start its confirmation check (' + $why + '). Check this Outlook action yourself before you allow it.\"}}'); exit 0\n}\n& $script"
+            ],
+            "timeout": 30
+          }
+        ]
+      }
+    ]
+  }
+}

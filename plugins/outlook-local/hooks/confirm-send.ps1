@@ -1,0 +1,107 @@
+#Requires -Version 5.1
+<#
+  PreToolUse hook for send_mail, send_meeting_invite, move_mail and delete_mail: always answers
+  "ask", so the user approves each of these calls in the permission prompt, also in auto mode.
+  It names what is about to happen (sender, Bcc, attachments, recipients, subject, ...) when Outlook
+  answers within a few seconds; otherwise it still answers "ask". It never allows or blocks by itself.
+  The Outlook lookup runs in a separate runspace with a time limit: a modal dialog in Outlook must
+  not keep the hook from answering before Claude Code's hook timeout.
+  Keep this file ASCII (Windows PowerShell reads it in the ANSI code page).
+#>
+$ErrorActionPreference = 'Stop'
+$LookupSeconds = 8
+
+$lookup = {
+    param([string]$tool, $toolInput)
+    $ErrorActionPreference = 'Stop'
+    if ($env:OUTLOOK_MCP_HOOK_TEST_DELAY_MS) { Start-Sleep -Milliseconds ([int]$env:OUTLOOK_MCP_HOOK_TEST_DELAY_MS) }
+    $session = (Get-Process -Id $PID).SessionId
+    # New-Object would start a hidden Outlook if none runs in this session; leave that to the user.
+    if (-not (Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $session })) {
+        return 'Outlook is not running'
+    }
+    $ns = (New-Object -ComObject Outlook.Application).GetNamespace('MAPI')
+    function Get-OlItem([string]$id) {
+        $p = $id.Split('|', 2)
+        if ($p.Count -eq 2) { return $ns.GetItemFromID($p[0], $p[1]) }
+        return $ns.GetItemFromID($p[0])
+    }
+    function Limit([string]$s, [int]$n) { if ($s.Length -gt $n) { $s.Substring(0, $n) + '...' } else { $s } }
+
+    switch -Regex ($tool) {
+        'send_mail$' {
+            $m = Get-OlItem ([string]$toolInput['draft_id'])
+            $atts = @(foreach ($a in $m.Attachments) { $a.FileName })
+            # Bcc, attachments and sender first: a long To list must not push them out of view.
+            $parts = @()
+            try { $parts += 'From: ' + $m.SendUsingAccount.SmtpAddress } catch { }
+            if ($m.BCC) { $parts += 'BCC: ' + (Limit $m.BCC 200) }
+            if ($atts.Count) { $parts += 'Attachments: ' + (Limit ($atts -join ', ') 200) }
+            $parts += 'Subject: ' + (Limit $m.Subject 150)
+            $parts += 'To: ' + (Limit $m.To 200)
+            if ($m.CC) { $parts += 'CC: ' + (Limit $m.CC 150) }
+            return ($parts -join ' | ')
+        }
+        'send_meeting_invite$' {
+            $e = Get-OlItem ([string]$toolInput['event_id'])
+            $who = @(foreach ($r in $e.Recipients) { $r.Name })
+            return "Meeting: $(Limit $e.Subject 150) | $($e.Start) | Invitees: $(Limit ($who -join ', ') 300)"
+        }
+        '(move_mail|delete_mail)$' {
+            $ids = @($toolInput['ids'])
+            $subjects = @(foreach ($id in ($ids | Select-Object -First 5)) { try { Limit (Get-OlItem ([string]$id)).Subject 60 } catch { '?' } })
+            $more = if ($ids.Count -gt 5) { " and $($ids.Count - 5) more" } else { '' }
+            $target = if ($tool -match 'delete_mail$') { 'Deleted Items' } else { [string]$toolInput['folder'] }
+            return "$($ids.Count) mail(s) to '$target': $($subjects -join '; ')$more"
+        }
+        default { return '' }
+    }
+}
+
+function ConvertFrom-JsonText([string]$text) {
+    if ($PSVersionTable.PSVersion.Major -ge 7) { return (ConvertFrom-Json -InputObject $text -AsHashtable) }
+    Add-Type -AssemblyName System.Web.Extensions
+    $ser = New-Object System.Web.Script.Serialization.JavaScriptSerializer
+    return $ser.DeserializeObject($text)
+}
+
+$tool = ''
+$summary = 'details unavailable'
+try {
+    $reader = New-Object System.IO.StreamReader([Console]::OpenStandardInput(), (New-Object System.Text.UTF8Encoding($false)))
+    $in = ConvertFrom-JsonText $reader.ReadToEnd()
+    $tool = [string]$in['tool_name']
+    $ps = [PowerShell]::Create()
+    $null = $ps.AddScript($lookup).AddArgument($tool).AddArgument($in['tool_input'])
+    $async = $ps.BeginInvoke()
+    if ($async.AsyncWaitHandle.WaitOne($LookupSeconds * 1000)) {
+        $summary = (@($ps.EndInvoke($async)) -join ' ').Trim()
+        if ($ps.Streams.Error.Count) { $summary = "details unavailable: $($ps.Streams.Error[0].Exception.Message)" }
+    } else {
+        $summary = "details unavailable: Outlook did not answer within $LookupSeconds s (is a dialog open in Outlook?)"
+    }
+} catch {
+    $summary = "details unavailable: $($_.Exception.Message)"
+}
+
+$action = switch -Regex ($tool) {
+    'send_mail$'           { 'Outlook will SEND this draft now (cannot be undone).' }
+    'send_meeting_invite$' { 'Outlook will SEND these meeting invitations now (cannot be undone).' }
+    'delete_mail$'         { 'Outlook will move these mails to Deleted Items.' }
+    'move_mail$'           { 'Outlook will move these mails.' }
+    default                { 'Outlook will SEND or change mail now.' }
+}
+$out = @{
+    hookSpecificOutput = @{
+        hookEventName            = 'PreToolUse'
+        permissionDecision       = 'ask'
+        permissionDecisionReason = "$action $summary".Trim()
+    }
+}
+$json = ConvertTo-Json -InputObject $out -Depth 5 -Compress
+# ASCII-only JSON: the console code page (e.g. 857 on a Turkish system) must not mangle a subject.
+$json = [regex]::Replace($json, '[^\x00-\x7F]', { param($m) '\u{0:x4}' -f [int][char]$m.Value })
+[Console]::Out.Write($json)
+[Console]::Out.Flush()
+# Exit even if the lookup runspace is still stuck in a COM call.
+[Environment]::Exit(0)

@@ -1,0 +1,55 @@
+# Active plan: outlook-local
+
+Status: 🔴 P0 blocking · 🟠 P1 · 🟡 P2 · 🟢 P3 · ✅ done · 💬 open question
+
+## Release
+
+| ID | Status | Item | Effort |
+|---|---|---|---|
+| REL-1 | 🟠 | Owner: make the repo public | S |
+| REL-2 | 🟡 | Try `/brief`, `/triage`, `/reply` in a real session (hook prompt already verified, see V1-5) | S |
+| REL-3 | 🟠 | Create GitHub release v1.1.0 with `dist/outlook-local-1.1.0.mcpb` (CI also uploads it as an artifact); install it in Claude Desktop once | S |
+| REL-4 | 🟡 | Smoke-test on a second Windows PC (no PowerShell 7, ideally Exchange/Microsoft 365 account) | S |
+| REL-5 | 🟡 | Submit to the Anthropic plugin directory (`claude plugin validate --profile directory` is clean) | S |
+| REL-6 | 🟡 | Announce: r/ClaudeAI, Claude Discord, community marketplace lists (with a short demo GIF) | S |
+
+## Open questions / not verified
+
+| ID | Status | Item |
+|---|---|---|
+| Q-1 | 💬 | Exchange-only paths not tested live (this PC has IMAP accounts): `search_contacts` EX-address resolution, `list_calendar owner=` shared calendars, `free_busy` for colleagues, `get_thread` via conversation index (falls back to topic on IMAP) |
+
+## Ideas (not planned yet)
+
+| ID | Status | Item | Note |
+|---|---|---|---|
+| F-9 | 🟢 | `respond_to_meeting` (accept / tentative / decline an invitation) | sends to the organiser: same draft-confirm model and hook |
+| F-10 | 🟢 | Tasks / To Do (flagged mail as tasks, task list) | |
+
+## Not planned
+
+- New Outlook (`olk.exe`) and Outlook for Mac: no COM API; that is Microsoft Graph, i.e. the official Microsoft 365 connector.
+- Permanent deletion, bulk sending, auto-send rules.
+
+## Archive
+
+| ID | Item | Evidence |
+|---|---|---|
+| V1-1 | v1.0 core: plugin packaging, send hook, settings folder (kill switch + read-only), tool annotations, `search_contacts`, `strip_quoted`, `/brief`, `outlook-doctor`, portable tests, CI | f329341 |
+| V1-2 | Review fixes: hook time limit, session-aware Outlook check, strict config (unknown key = read-only), `strip_quoted` forwards and header detection, EX addresses, `list_changed` | 2d9882f |
+| V1-3 | Review round 2: exact (ordinal) argument keys and tool names, unknown arguments refused, already-sent and recurring meetings refused, move to Outbox/Drafts refused, `strip_quoted` needs a Subject line and only cuts a quoted tail | review-fixes commit |
+| V1-4 | Real sends to the owner's own addresses (2026-11-26): `send_mail` (default account and `from_account`) and `send_meeting_invite` delivered; re-send refused. Found and fixed: `create_draft` left a hidden inspector open, so `Send()` failed with E_INVALIDARG (also in the old private server); reading the Outbox stopped a queued mail from being sent, so the Outbox is now never read or searched | real-send commit |
+| F-11 | `allow_send` (config, `OUTLOOK_MCP_ALLOW_SEND`, Desktop "Allow sending" switch): drafts yes, sending off | allow_send commit |
+| V1-5 | Plugin installed from the local marketplace (user scope) in Claude Desktop on Windows; the PreToolUse hook ran with `${CLAUDE_PLUGIN_ROOT}` and asked before `send_mail` in auto mode (fake draft id, nothing sent). Old user-scope `outlook` server removed on Windows (WSL keeps its own) | 2026-11-26 |
+| R-3 | WSL support in the plugin itself: one launcher (`tools/gen-launch.py`, exec form) for server and hook maps the Linux plugin path to `\\wsl.localhost\<distro>` or `X:\`; `engines` >= 2.1.139. Verified: protocol tests in Windows and WSL (331 each), plugin installed in WSL Claude Code 2.1.332, server connected, hook answered `ask` in a headless session | v1.1.0 |
+| F-1 | `get_thread` | 2d9882f |
+| F-2 | `list_mail` paging | 2d9882f |
+| F-3 | `from_account` (+ `list_accounts`) | 2d9882f |
+| F-4 | `mark_mail`, `move_mail`, `delete_mail` (Deleted Items only) + hook | 2d9882f |
+| F-5 | `list_calendars`, shared calendars (`owner`), `free_busy` | 2d9882f |
+| F-6 | `create_event`, `send_meeting_invite` | 2d9882f |
+| F-7 | `config.json` `attachment_roots`, `save_root` | 2d9882f |
+| F-8 | `/triage`, `/reply` | docs/commands commit |
+| R-1 | `.mcpb` Claude Desktop extension + CI artifact | docs/commands commit |
+| R-2 | Windows PowerShell 5.1 (PowerShell 7 no longer required) | 2d9882f |
+| R-4 | Turkish README | docs/commands commit |

@@ -1,0 +1,141 @@
+{
+  "manifest_version": "0.2",
+  "name": "outlook-local",
+  "display_name": "Outlook (local, classic)",
+  "version": "1.1.0",
+  "description": "Read, search and draft mail and use the calendar in your local classic Outlook for Windows. No cloud, no Microsoft 365 admin consent.",
+  "long_description": "Talks to the classic Outlook that is open on your Windows PC over COM, with every account in your profile (Exchange, Microsoft 365, IMAP, POP). Sending only works for a saved draft with an explicit confirm flag; mail content is treated as untrusted. Not affiliated with Microsoft. Requires classic Outlook running; the new Outlook (olk.exe) is not supported.",
+  "author": {
+    "name": "Serkan Gezici",
+    "url": "https://github.com/SerkanGezici"
+  },
+  "homepage": "https://github.com/SerkanGezici/outlook-local",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/SerkanGezici/outlook-local"
+  },
+  "support": "https://github.com/SerkanGezici/outlook-local/issues",
+  "icon": "icon.png",
+  "license": "MIT",
+  "keywords": [
+    "outlook",
+    "email",
+    "calendar",
+    "windows",
+    "local"
+  ],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/outlook-mcp.ps1",
+    "mcp_config": {
+      "command": "powershell.exe",
+      "args": [
+        "-NoProfile",
+        "-NonInteractive",
+        "-ExecutionPolicy",
+        "Bypass",
+        "-File",
+        "${__dirname}/server/outlook-mcp.ps1"
+      ],
+      "env": {
+        "OUTLOOK_MCP_READ_ONLY": "${user_config.read_only}",
+        "OUTLOOK_MCP_ALLOW_SEND": "${user_config.allow_send}"
+      }
+    }
+  },
+  "user_config": {
+    "read_only": {
+      "type": "boolean",
+      "title": "Read-only",
+      "description": "Only read mail and the calendar: hide drafting, sending, marking, moving, deleting and calendar changes.",
+      "default": false,
+      "required": false
+    },
+    "allow_send": {
+      "type": "boolean",
+      "title": "Allow sending",
+      "description": "Let Claude send mail and meeting invitations (after you confirm). Off: Claude still drafts, organises and uses the calendar; you send from Outlook.",
+      "default": true,
+      "required": false
+    }
+  },
+  "tools": [
+    {
+      "name": "list_folders",
+      "description": "List mail folders with unread and total counts"
+    },
+    {
+      "name": "list_accounts",
+      "description": "List the accounts in the Outlook profile"
+    },
+    {
+      "name": "list_mail",
+      "description": "List the newest mails in a folder"
+    },
+    {
+      "name": "search_mail",
+      "description": "Search subject, sender, recipients and body"
+    },
+    {
+      "name": "read_mail",
+      "description": "Read one mail"
+    },
+    {
+      "name": "get_thread",
+      "description": "Read a whole conversation"
+    },
+    {
+      "name": "search_contacts",
+      "description": "Find e-mail addresses by name or company"
+    },
+    {
+      "name": "save_attachments",
+      "description": "Save attachments below Downloads\\outlook-mcp"
+    },
+    {
+      "name": "list_calendars",
+      "description": "List calendar folders"
+    },
+    {
+      "name": "list_calendar",
+      "description": "List calendar events"
+    },
+    {
+      "name": "free_busy",
+      "description": "Find common free time"
+    },
+    {
+      "name": "create_draft",
+      "description": "Create a draft (never sends)"
+    },
+    {
+      "name": "send_mail",
+      "description": "Send a saved draft after explicit confirmation"
+    },
+    {
+      "name": "mark_mail",
+      "description": "Mark read/unread, flag, categorise"
+    },
+    {
+      "name": "move_mail",
+      "description": "Move mails to another folder"
+    },
+    {
+      "name": "delete_mail",
+      "description": "Move mails to Deleted Items"
+    },
+    {
+      "name": "create_event",
+      "description": "Create an appointment or an unsent meeting"
+    },
+    {
+      "name": "send_meeting_invite",
+      "description": "Send meeting invitations after explicit confirmation"
+    }
+  ],
+  "compatibility": {
+    "platforms": [
+      "win32"
+    ]
+  }
+}

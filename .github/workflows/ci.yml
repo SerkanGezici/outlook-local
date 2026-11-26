@@ -1,0 +1,35 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    # Outlook is not installed on the runner: only the tests that need no Outlook run here,
+    # with both Windows PowerShell 5.1 (what the plugin uses) and PowerShell 7.
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Protocol, unit and hook tests (powershell.exe and pwsh)
+        run: python -X utf8 plugins/outlook-local/tests/test_protocol.py
+      - name: Manifests are valid JSON
+        shell: pwsh
+        run: |
+          Get-ChildItem -Recurse -Include *.json -File -Exclude package*.json | ForEach-Object {
+            Get-Content -Raw $_.FullName | ConvertFrom-Json | Out-Null
+            "ok $($_.FullName)"
+          }
+      - name: Build the Claude Desktop extension
+        shell: powershell
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File tools/build-mcpb.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: outlook-local-mcpb
+          path: dist/*.mcpb
