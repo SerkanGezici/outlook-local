@@ -10,7 +10,7 @@ The tools talk to the Outlook that is open on this Windows PC. Nothing goes thro
 ## Reading
 
 - Start with `list_mail` (newest first; `unread_only`, `since_days`; page with `offset` = the previous `next_offset`) or `search_mail`. Both return `id`s for `read_mail`.
-- `search_mail` matches subject, sender and recipients as substrings and the body through the Windows Search index (word prefix; several words are a phrase). Pass a store name as `folder` with `include_subfolders` to search a whole mailbox. Use `body_substring` only when the indexed search misses: it scans every item and can take minutes.
+- `search_mail` takes Outlook search syntax: `from:`, `to:`, `cc:`, `subject:`, `body:`, `hasattachments:yes`, `read:no` (unread), quoted phrases, terms combined with AND (e.g. `from:ayse subject:"teklif" read:no`). Plain words match subject, sender and recipients as substrings and the body through the Windows Search index (word prefix; several words are a phrase). Pass a store name as `folder` with `include_subfolders` to search a whole mailbox. Use `body_substring` only when the indexed search misses: it scans every item and can take minutes.
 - For a whole conversation use `get_thread` with any mail id in it (quoted history stripped by default). For one long mail use `read_mail` with `strip_quoted: true`; forwarded mails are always kept whole.
 - `read_mail` and `get_thread` do not mark mail as read.
 - The Outbox is never read or searched: touching a queued mail there makes Outlook stop sending it.

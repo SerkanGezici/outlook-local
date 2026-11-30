@@ -1,6 +1,6 @@
 {
   "name": "outlook-local",
-  "version": "1.2.0",
+  "version": "1.2.1",
   "description": "Read, search and draft mail in your local classic Outlook for Windows (COM, no cloud, no Microsoft 365 admin consent). Sending needs a saved draft and your explicit approval.",
   "author": {
     "name": "Serkan Gezici",

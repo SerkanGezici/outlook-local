@@ -28,7 +28,7 @@ $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 
-$ServerVersion = '1.2.0'
+$ServerVersion = '1.2.1'
 $IsPS7 = $PSVersionTable.PSVersion.Major -ge 7
 if (-not $IsPS7) { Add-Type -AssemblyName System.Web.Extensions }
 $JsonHasDateKind = $IsPS7 -and (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
@@ -487,12 +487,58 @@ function Get-SearchFolders($root, [bool]$recurse) {
     return , $list
 }
 
+# Outlook Instant Search syntax in the query: from:, to:, cc:, subject:, body:, hasattachments:yes|no,
+# read:no|yes (aliases unread, isread:false, is:unread, unread:true). Values may be quoted; terms combine
+# with AND (a literal AND is ignored). Whatever is left is the free text searched across the fields.
+# Models write this syntax unprompted; taken as a literal substring it matched nothing.
+function Split-SearchQuery([string]$query) {
+    $ops = [System.Collections.Generic.List[object]]::new()
+    $free = [System.Collections.Generic.List[string]]::new()
+    $rx = '(?i)(?:(is|[a-z]+):)?(?:"([^"]*)"|(\S+))'
+    foreach ($m in [regex]::Matches($query, $rx)) {
+        $key = $m.Groups[1].Value.ToLowerInvariant()
+        $val = if ($m.Groups[2].Success) { $m.Groups[2].Value } else { $m.Groups[3].Value }
+        if (-not $key -and $val -ceq 'AND') { continue }
+        if (-not $key -and $val -ieq 'unread') { $ops.Add(@('read', 'no')); continue }
+        switch ($key) {
+            { $_ -in @('from', 'to', 'cc', 'subject', 'body', 'hasattachments', 'hasattachment') } {
+                $ops.Add(@($key.TrimEnd('s').Replace('hasattachment', 'hasattachments'), $val)); continue }
+            { $_ -in @('read', 'isread') } { $ops.Add(@('read', $val)); continue }
+            'unread' { $ops.Add(@('read', $(if ($val -match '^(?i)(true|yes|1)$') { 'no' } else { 'yes' }))); continue }
+            'is' { if ($val -ieq 'unread') { $ops.Add(@('read', 'no')) } elseif ($val -ieq 'read') { $ops.Add(@('read', 'yes')) }
+                   else { $free.Add($m.Value) }; continue }
+            default { if ($key) { $free.Add($m.Value) } else { $free.Add($val) } }
+        }
+    }
+    return @{ ops = $ops; free = ($free -join ' ').Trim() }
+}
+
+function Get-OpCondition([string]$key, [string]$val) {
+    $v = $val.Replace("'", "''")
+    switch ($key) {
+        'from'    { return "(`"urn:schemas:httpmail:fromname`" LIKE '%$v%' OR `"urn:schemas:httpmail:fromemail`" LIKE '%$v%')" }
+        'to'      { return "`"urn:schemas:httpmail:displayto`" LIKE '%$v%'" }
+        'cc'      { return "`"urn:schemas:httpmail:displaycc`" LIKE '%$v%'" }
+        'subject' { return "`"urn:schemas:httpmail:subject`" LIKE '%$v%'" }
+        'body'    {
+            $b = '"urn:schemas:httpmail:textdescription"'
+            if ($v -match '\s') { return "$b ci_phrasematch '$v'" } else { return "$b ci_startswith '$v'" } }
+        'hasattachments' {
+            $yes = $val -match '^(?i)(yes|true|1)$'
+            return "`"urn:schemas:httpmail:hasattachment`" = $(if ($yes) { 1 } else { 0 })" }
+        'read' {
+            $isRead = $val -match '^(?i)(yes|true|1)$'
+            return "`"urn:schemas:httpmail:read`" = $(if ($isRead) { 1 } else { 0 })" }
+    }
+}
+
 function Invoke-SearchMail($a) {
     $query = [string](Get-Arg $a 'query' '')
     if (-not $query.Trim()) { throw "query is required" }
     $limit = [Math]::Min([int](Get-Arg $a 'limit' 20), 200)
     $fieldSet = [string](Get-Arg $a 'fields' 'all')
-    $q = $query.Trim().Replace("'", "''")
+    $parsed = Split-SearchQuery $query
+    $q = $parsed.free.Replace("'", "''")
 
     # Header fields: substring LIKE (fast enough). Body: the Windows Search index (word prefix for one
     # word, phrase for several). Substring LIKE on the body scans every item: minutes on a 60k folder.
@@ -503,15 +549,21 @@ function Invoke-SearchMail($a) {
         default   { @('urn:schemas:httpmail:subject', 'urn:schemas:httpmail:fromname',
                       'urn:schemas:httpmail:fromemail', 'urn:schemas:httpmail:displayto') }
     }
-    $conds = [System.Collections.Generic.List[string]]::new()
-    foreach ($p in $header) { $conds.Add("`"$p`" LIKE '%$q%'") }
-    if ($fieldSet -in @('all', 'body')) {
-        $bodyProp = '"urn:schemas:httpmail:textdescription"'
-        if (Get-Arg $a 'body_substring' $false) { $conds.Add("$bodyProp LIKE '%$q%'") }
-        elseif ($q -match '\s') { $conds.Add("$bodyProp ci_phrasematch '$q'") }
-        else { $conds.Add("$bodyProp ci_startswith '$q'") }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($op in $parsed.ops) { $parts.Add((Get-OpCondition $op[0] $op[1])) }
+    if ($q) {
+        $conds = [System.Collections.Generic.List[string]]::new()
+        foreach ($p in $header) { $conds.Add("`"$p`" LIKE '%$q%'") }
+        if ($fieldSet -in @('all', 'body')) {
+            $bodyProp = '"urn:schemas:httpmail:textdescription"'
+            if (Get-Arg $a 'body_substring' $false) { $conds.Add("$bodyProp LIKE '%$q%'") }
+            elseif ($q -match '\s') { $conds.Add("$bodyProp ci_phrasematch '$q'") }
+            else { $conds.Add("$bodyProp ci_startswith '$q'") }
+        }
+        if ($conds.Count) { $parts.Add('(' + ($conds -join ' OR ') + ')') }
     }
-    $filter = '(' + ($conds -join ' OR ') + ')'
+    if (-not $parts.Count) { throw "query has no search terms" }
+    $filter = '(' + ($parts -join ' AND ') + ')'
     $sinceDays = Get-Arg $a 'since_days'
     if ($sinceDays) {
         # DASL compares dates in UTC.
@@ -546,10 +598,15 @@ function Invoke-SearchMail($a) {
         }
     }
     $sorted = @($hits | Sort-Object { $_.received } -Descending | Select-Object -First $limit)
-    return [ordered]@{
+    $result = [ordered]@{
         query = $query; searched_folders = $folders.Count; skipped_folders = $skipped
         count = $sorted.Count; mails = $sorted
     }
+    if (-not $sorted.Count) {
+        $result['hint'] = 'No match. Use a shorter distinctive word or narrow with from:, subject:, read:no; ' +
+            'list_mail with unread_only lists unread mail without a query.'
+    }
+    return $result
 }
 
 function Get-BodyText($item, [bool]$strip, [int]$maxChars) {
@@ -1360,11 +1417,13 @@ $Tools = @(
     }
     @{
         name = 'search_mail'
-        description = 'Search mails. Subject/sender/recipients: case-insensitive substring. Body: Windows Search ' +
-            'index (word prefix; several words = phrase).'
+        description = 'Search mails with Outlook search syntax. Plain words: case-insensitive substring of subject, ' +
+            'sender and recipients, and the body through the Windows Search index (word prefix; several words = phrase). ' +
+            'Narrow with from:, to:, cc:, subject:, body:, hasattachments:yes, read:no (unread); quote phrases ' +
+            '(subject:"Offer list"); terms combine with AND. Example: from:ayse subject:"teklif" read:no.'
         annotations = New-ReadAnnotations 'Search mails'
         inputSchema = @{ type = 'object'; required = @('query'); properties = [ordered]@{
-            query              = @{ type = 'string' }
+            query              = @{ type = 'string'; description = 'Words and/or from:, to:, cc:, subject:, body:, hasattachments:yes, read:no.' }
             folder             = @{ type = 'string'; default = 'inbox' }
             include_subfolders = @{ type = 'boolean'; default = $false }
             fields             = @{ type = 'string'; enum = @('all', 'subject', 'from', 'body'); default = 'all' }

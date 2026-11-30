@@ -12,7 +12,7 @@
       "name": "outlook-local",
       "source": "./plugins/outlook-local",
       "description": "Read, search and draft mail in your local classic Outlook for Windows (COM, no cloud). Sending needs a saved draft and your explicit approval.",
-      "version": "1.2.0",
+      "version": "1.2.1",
       "category": "productivity"
     }
   ]

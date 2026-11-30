@@ -83,6 +83,18 @@ def run(t, shell):
                         f"search_mail '{word}' finds newest mail", err or json.dumps(hits)[:300])
                 # Body must go through the search index; a full scan takes minutes on a large inbox.
                 t.check(took < 30, f"search_mail under 30 s ({took:.1f} s)")
+                # Outlook search syntax: operators narrow instead of being matched as literal text.
+                sender = (first.get("from_email") or "").split("@")[0]
+                q = f'subject:"{word}" AND from:{sender}' if sender else f'subject:"{word}"'
+                hits, err = c.call("search_mail", query=q, limit=5, since_days=60)
+                t.check(err is None and any(m["id"] == first["id"] for m in hits["mails"]),
+                        f"search_mail Outlook syntax '{q}'", err or json.dumps(hits)[:300])
+                hits, err = c.call("search_mail", query="read:no", limit=50, since_days=60)
+                t.check(err is None and all(m["unread"] for m in hits["mails"]),
+                        "search_mail read:no returns only unread", err or json.dumps(hits)[:300])
+                hits, err = c.call("search_mail", query="zz-no-such-" + tag, since_days=60)
+                t.check(err is None and hits["count"] == 0 and hits.get("hint"), "search_mail no match -> hint",
+                        err or json.dumps(hits)[:300])
 
         sent, err = c.call("list_mail", folder="sent", limit=30)
         me = sent["mails"][0]["from_email"] if sent and sent["count"] else None
