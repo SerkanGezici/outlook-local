@@ -73,6 +73,9 @@ def run(t, shell):
             t.check(all("conversation_id" in m and "conversation_topic" in m for m in inbox["mails"])
                     and isinstance(first["conversation_topic"], str),
                     "list_mail returns conversation_id and conversation_topic", json.dumps(first)[:300])
+            topics = [m["conversation_id"] or m["conversation_topic"] for m in inbox["mails"]]
+            t.check(("thread_hint" in inbox) == (len(set(topics)) < len(topics)),
+                    "list_mail thread_hint only when a thread repeats", json.dumps(inbox.get("thread_hint"))[:300])
             thread, err = c.call("get_thread", id=first["id"])
             t.check(err is None and thread["count"] >= 1 and thread["method"] in ("conversation", "topic"),
                     f"get_thread ({thread and thread['method']}, {thread and thread['count']} mails)", err or "")

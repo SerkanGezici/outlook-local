@@ -28,7 +28,7 @@ $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 
-$ServerVersion = '1.3.1'
+$ServerVersion = '1.3.2'
 $IsPS7 = $PSVersionTable.PSVersion.Major -ge 7
 if (-not $IsPS7) { Add-Type -AssemblyName System.Web.Extensions }
 $JsonHasDateKind = $IsPS7 -and (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
@@ -474,10 +474,35 @@ function Invoke-ListMail($a) {
         $i++
     }
     $hasMore = (-not $reachedCutoff) -and ($i -le $total)
-    return [ordered]@{
+    $result = [ordered]@{
         folder = Get-FolderPath $folder; offset = $offset; count = $out.Count; mails = $out
         next_offset = if ($hasMore) { $offset + $out.Count } else { $null }
     }
+    $hint = Get-ThreadHint $out
+    if ($hint) { $result['thread_hint'] = $hint }
+    return $result
+}
+
+function Get-ThreadHint($mails) {
+    # Mails of one conversation (newest first): the newest quotes the earlier ones, so reading it is enough.
+    $groups = [ordered]@{}
+    $n = 0
+    foreach ($m in $mails) {
+        $n++
+        $key = if ($m['conversation_id']) { 'id:' + $m['conversation_id'] } elseif ($m['conversation_topic']) { 't:' + $m['conversation_topic'] } else { $null }
+        if (-not $key) { continue }
+        if (-not $groups.Contains($key)) { $groups[$key] = [System.Collections.Generic.List[int]]::new() }
+        $groups[$key].Add($n)
+    }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    foreach ($k in $groups.Keys) {
+        $idx = $groups[$k]
+        if ($idx.Count -lt 2) { continue }
+        $topic = [string]$mails[$idx[0] - 1]['conversation_topic']
+        $parts.Add("mails $($idx -join ', ') are one thread ('$topic'): read_mail only mail $($idx[0]), the newest")
+    }
+    if (-not $parts.Count) { return $null }
+    return (($parts -join '; ') + '. The newest mail quotes the earlier ones; use get_thread if its body is cut.')
 }
 
 function Get-SearchFolders($root, [bool]$recurse) {
@@ -606,6 +631,8 @@ function Invoke-SearchMail($a) {
         query = $query; searched_folders = $folders.Count; skipped_folders = $skipped
         count = $sorted.Count; mails = $sorted
     }
+    $hint = Get-ThreadHint $sorted
+    if ($hint) { $result['thread_hint'] = $hint }
     if (-not $sorted.Count) {
         $result['hint'] = 'No match. Use a shorter distinctive word or narrow with from:, subject:, read:no; ' +
             'list_mail with unread_only lists unread mail without a query.'

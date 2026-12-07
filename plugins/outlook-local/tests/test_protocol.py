@@ -243,6 +243,19 @@ def unit_checks(t, shell):
         t.check(r["text"] == want and r["removed"] >= 0 and r["removed"] == len(body) - len(r["text"]),
                 f"strip_quoted: {name}", json.dumps(r)[:300])
 
+    # Get-ThreadHint: mails of one conversation are named so a client reads only the newest.
+    mails = [{"conversation_id": "A", "conversation_topic": "tekinyer maliyet"},
+             {"conversation_id": "B", "conversation_topic": "other"},
+             {"conversation_id": "A", "conversation_topic": "tekinyer maliyet"},
+             {"conversation_id": "", "conversation_topic": "imap"},
+             {"conversation_id": "", "conversation_topic": "imap"}]
+    res = run_library(shell, """
+        $m = @(foreach ($x in $data) { [ordered]@{ conversation_id = $x.conversation_id; conversation_topic = $x.conversation_topic } })
+        [ordered]@{ hint = Get-ThreadHint $m; none = Get-ThreadHint @($m[0], $m[1]) }""", mails)
+    t.check("mails 1, 3 are one thread ('tekinyer maliyet'): read_mail only mail 1" in (res["hint"] or "")
+            and "mails 4, 5 are one thread ('imap')" in res["hint"] and res["none"] is None,
+            "thread_hint groups mails by conversation", json.dumps(res)[:300])
+
     # Get-Config: anything unexpected means read-only.
     with tempfile.TemporaryDirectory() as tmp:
         cases = []
