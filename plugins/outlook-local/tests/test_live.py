@@ -70,6 +70,9 @@ def run(t, shell):
             mail, err = c.call("read_mail", id=first["id"], max_chars=300)
             t.check(err is None and mail["subject"] == first["subject"], "read_mail", err or "")
             t.check(mail and "reply_to" in mail and "reply_to_warning" in mail, "read_mail has reply_to fields")
+            t.check(all("conversation_id" in m and "conversation_topic" in m for m in inbox["mails"])
+                    and isinstance(first["conversation_topic"], str),
+                    "list_mail returns conversation_id and conversation_topic", json.dumps(first)[:300])
             thread, err = c.call("get_thread", id=first["id"])
             t.check(err is None and thread["count"] >= 1 and thread["method"] in ("conversation", "topic"),
                     f"get_thread ({thread and thread['method']}, {thread and thread['count']} mails)", err or "")

@@ -28,7 +28,7 @@ $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 
-$ServerVersion = '1.3.0'
+$ServerVersion = '1.3.1'
 $IsPS7 = $PSVersionTable.PSVersion.Major -ge 7
 if (-not $IsPS7) { Add-Type -AssemblyName System.Web.Extensions }
 $JsonHasDateKind = $IsPS7 -and (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
@@ -301,6 +301,10 @@ function Get-MailSummary($item) {
         categories  = Get-Prop $item 'Categories'
         attachments = [int](Get-Prop (Get-Prop $item 'Attachments') 'Count')
         type        = Get-Prop $item 'MessageClass'
+        # Same conversation_id (or, on IMAP/POP where it is empty, same conversation_topic) = one thread:
+        # the newest mail quotes the earlier ones, so a summary can read just that one or call get_thread.
+        conversation_id    = [string](Get-Prop $item 'ConversationID')
+        conversation_topic = [string](Get-Prop $item 'ConversationTopic')
     }
 }
 
@@ -1404,7 +1408,8 @@ $Tools = @(
     }
     @{
         name = 'list_mail'
-        description = 'List the newest mails in a folder (newest first). Returns ids for read_mail. Page with offset/next_offset.'
+        description = 'List the newest mails in a folder (newest first). Returns ids for read_mail. Page with offset/next_offset. ' +
+            'Mails sharing conversation_id (or conversation_topic when the id is empty) are one thread.'
         annotations = New-ReadAnnotations 'List mails'
         inputSchema = @{ type = 'object'; properties = [ordered]@{
             folder      = @{ type = 'string'; default = 'inbox'; description = 'inbox, sent, drafts, deleted, junk, outbox, or a path like "inbox/Projects" or ' +

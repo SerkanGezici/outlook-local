@@ -15,7 +15,7 @@ A Claude Code plugin (and a Claude Desktop extension) that lets Claude read, sea
 | Tool | What it does |
 |---|---|
 | `list_folders`, `list_accounts` | Folders of all accounts with unread/total counts; the accounts in your profile |
-| `list_mail` | Newest mails in a folder (unread only, last N days), paged with `offset` |
+| `list_mail` | Newest mails in a folder (unread only, last N days), paged with `offset`; `conversation_id` / `conversation_topic` group a thread without opening it |
 | `search_mail` | Outlook search syntax (`from:`, `to:`, `cc:`, `subject:`, `body:`, `hasattachments:yes`, `read:no`); plain words as substring in subject / sender / recipients, body through the Windows Search index; one folder or a whole mailbox |
 | `read_mail` | Headers, recipients, plain-text body, attachments; `strip_quoted` drops the quoted history. Does not mark as read |
 | `get_thread` | A whole conversation, oldest first, from any mail in it |

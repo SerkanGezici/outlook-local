@@ -15,7 +15,7 @@ Claude'un **bilgisayarınızda açık olan klasik Windows Outlook'unda** mail ok
 | Araç | Ne yapar |
 |---|---|
 | `list_folders`, `list_accounts` | Tüm hesapların klasörleri (okunmamış ve toplam sayılarıyla); profildeki hesaplar |
-| `list_mail` | Bir klasördeki en yeni mailler (yalnız okunmamışlar, son N gün); `offset` ile sayfalama |
+| `list_mail` | Bir klasördeki en yeni mailler (yalnız okunmamışlar, son N gün); `offset` ile sayfalama; `conversation_id` / `conversation_topic` bir yazışmayı açmadan gruplar |
 | `search_mail` | Outlook arama söz dizimi (`from:`, `to:`, `cc:`, `subject:`, `body:`, `hasattachments:yes`, `read:no`); düz kelimeler konu, gönderen ve alıcılarda alt dize, gövdede Windows Search dizini; tek klasör ya da bütün posta kutusu |
 | `read_mail` | Başlıklar, alıcılar, düz metin gövde, ekler. `strip_quoted` alıntılanmış eski yazışmayı atar. Okundu işaretlemez |
 | `get_thread` | Bir yazışmanın tamamı, eskiden yeniye, içindeki herhangi bir mailden |
