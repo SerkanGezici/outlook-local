@@ -9,13 +9,14 @@ Status: 🔴 P0 blocking · 🟠 P1 · 🟡 P2 · 🟢 P3 · ✅ done · 💬 op
 | REL-2 | 🟡 | Try `/brief`, `/triage`, `/reply` in a real session (hook prompt already verified, see V1-5) | S |
 | REL-3 | 🟡 | Install `.mcpb` 1.1.0 in Claude Desktop once (1.0.0 installed) | S |
 | REL-4 | 🟡 | Smoke-test on a second Windows PC (no PowerShell 7, ideally Exchange/Microsoft 365 account) | S |
-| REL-5 | 💬 | Anthropic directory (portal re-validation on main @ b74601a: 6 blocking, 8 refused, 2 warnings, down from 12/9/3). All that is left comes from two rules: non-Verified orgs may not ship local MCP servers, command hooks, `.ps1` files or `allowed-tools` beyond Read/Grep/Glob/LS; and the validator does not read PowerShell scripts, so registry, credential and "hook can approve" findings stay for a human reviewer. Owner: request "Verified" (claude.ai/directory/manage > Help and appeals > Request verified; paid plan + proven domain), then re-validate `plugins/outlook-local` and submit with an appeal note for the PowerShell findings | S |
+| REL-5 | 💬 | **Note v1.3.0:** the WSL launcher is back in `.mcp.json`/`hooks.json` (inline `-Command`), so the directory validator's "exec -File only" rule fails again; when Verified, decide between WSL support and a directory-only build. Anthropic directory (portal re-validation on main @ b74601a: 6 blocking, 8 refused, 2 warnings, down from 12/9/3). All that is left comes from two rules: non-Verified orgs may not ship local MCP servers, command hooks, `.ps1` files or `allowed-tools` beyond Read/Grep/Glob/LS; and the validator does not read PowerShell scripts, so registry, credential and "hook can approve" findings stay for a human reviewer. Owner: request "Verified" (claude.ai/directory/manage > Help and appeals > Request verified; paid plan + proven domain), then re-validate `plugins/outlook-local` and submit with an appeal note for the PowerShell findings | S |
 | REL-6 | 🟡 | Announce: r/ClaudeAI, Claude Discord, community marketplace lists (with a short demo GIF) | S |
 
 ## Open questions / not verified
 
 | ID | Status | Item |
 |---|---|---|
+| Q-2 | 🟡 | Flaky on Windows Python (also on v1.2.1, 1 of 2 runs): `list_changed after read-only off` gets two notifications, or the test's `config.json` write fails with PermissionError while the server reads it. WSL runs pass |
 | Q-1 | 💬 | Exchange-only paths not tested live (this PC has IMAP accounts): `search_contacts` EX-address resolution, `list_calendar owner=` shared calendars, `free_busy` for colleagues, `get_thread` via conversation index (falls back to topic on IMAP) |
 
 ## Ideas (not planned yet)
@@ -34,6 +35,7 @@ Status: 🔴 P0 blocking · 🟠 P1 · 🟡 P2 · 🟢 P3 · ✅ done · 💬 op
 
 | ID | Item | Evidence |
 |---|---|---|
+| R-5 | WSL launcher restored (owner: the plugin must work for everyone who installs it, also from WSL projects under `/mnt/c`, e.g. the claude-gemini-bridge desktop app). `tools/gen-launch.py` writes `.mcp.json`/`hooks.json` again; v1.2.0's other changes kept | v1.3.0 |
 | R-4 | Directory-ready v1.2.0: server and hook start with `powershell.exe -File ${CLAUDE_PLUGIN_ROOT}/...` (gen-launch launcher removed; WSL now needs a Linux-side project), `engines` dropped, hook text without allow/approve or backslash escapes, server lines <= 200 chars, env reads through one helper. Tests: protocol 332/332 Windows and WSL, live 128/128 | v1.2.0 |
 | REL-1 | Public repo `SerkanGezici/outlook-local` (one clean commit, noreply author); old history kept private in `outlook-local-dev` | 90f194b |
 | REL-3a | GitHub release v1.1.0 with `outlook-local-1.1.0.mcpb` | release v1.1.0 |

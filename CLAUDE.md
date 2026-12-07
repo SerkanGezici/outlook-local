@@ -9,9 +9,9 @@ README.md (English) and README.tr.md (Turkish) are kept in step.
 - `.claude-plugin/marketplace.json`: marketplace root (install: `/plugin marketplace add SerkanGezici/outlook-local`).
 - `plugins/outlook-local/`: the plugin. `server/outlook-mcp.ps1` is the whole MCP server (stdio JSON-RPC,
   stdout = protocol only, diagnostics to stderr). `hooks/` asks before send/move/delete. `skills/`, `commands/`.
-- `.mcp.json` and `hooks/hooks.json` start their script with `powershell.exe -File ${CLAUDE_PLUGIN_ROOT}/...`
-  (exec form, no shell, no inline code, no other variable): the only form the Claude directory validator accepts.
-  In WSL this works only when the working directory is on the Linux file system (see README, WSL).
+- `tools/gen-launch.py` writes `.mcp.json` and `hooks/hooks.json`: both start their script through one launcher
+  (exec form, no shell) that maps a WSL plugin path to `\\wsl.localhost\<distro>` or `X:\`. Edit the launcher there,
+  never the two JSON files by hand (test_protocol checks they match).
 - `mcpb/manifest.json` + `tools/build-mcpb.ps1`: the Claude Desktop extension (built into `dist/`, not committed).
 
 ## Architecture (Mini profile)
@@ -34,7 +34,7 @@ README.md (English) and README.tr.md (Turkish) are kept in step.
   with `InvokeMember` (plain assignment is silently ignored); check arrays with `.Count`.
 - Safety invariants (tests guard them; do not weaken without the owner's explicit decision):
   send tools take only an id + strict `confirm: true`; the hook always answers `ask` within its time
-  limit for send_mail, send_meeting_invite, move_mail, delete_mail, no permanent delete; attachment and
+  limit for send_mail, send_meeting_invite, move_mail, delete_mail, also when its launcher cannot find the plugin (fail closed); no permanent delete; attachment and
   save paths stay fenced; the server never starts Outlook and only counts Outlook in its own session;
   kill switch, read-only and allow_send are read on every call and anything unexpected in config means
   read-only with sending off; the environment can only make settings stricter;

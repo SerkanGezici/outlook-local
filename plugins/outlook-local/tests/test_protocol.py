@@ -16,7 +16,7 @@ import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcp_client import (HOOK, ON_WSL, ROOT, SERVER, Checks, Client, launch_command, launch_cwd, ps_env,  # noqa: E402
+from mcp_client import (HOOK, ON_WSL, ROOT, SERVER, Checks, Client, launch_command, ps_env,  # noqa: E402
                         refused, run_library, server_env, shells, win_path)
 
 READ_TOOLS = {"list_folders", "list_accounts", "list_mail", "search_mail", "read_mail", "get_thread",
@@ -289,8 +289,8 @@ def unit_checks(t, shell):
 def hook_checks(t, shell):
     def run_hook(payload, **env):
         started = time.time()
-        # Started exactly as hooks.json declares it (exec form, -File).
-        out = subprocess.run(launch_command("hook", shell), cwd=launch_cwd(), input=payload, capture_output=True, text=True,
+        # Started exactly as hooks.json declares it (exec form through the launcher).
+        out = subprocess.run(launch_command("hook", shell), input=payload, capture_output=True, text=True,
                              encoding="utf-8", errors="replace", env=ps_env(**env), timeout=60)
         try:
             decision = json.loads(out.stdout)["hookSpecificOutput"]
@@ -317,7 +317,7 @@ def hook_checks(t, shell):
 
 
 def launcher_checks(t, shell):
-    """The plugin starts wherever Claude Code installed it.
+    """The launcher finds the plugin wherever Claude Code installed it.
 
     A copy of the plugin goes to a folder with a quote and a space in its name. In WSL that folder is
     on the Linux file system (/tmp), the case a plugin installed inside WSL has.
@@ -330,24 +330,32 @@ def launcher_checks(t, shell):
         c = Client(shell, env=server_env(Path(tmp) / "settings"), root=root)
         try:
             init = c.initialize()["result"]
-            t.check(init["serverInfo"]["name"] == "outlook-local", f"server starts from a {where}")
+            t.check(init["serverInfo"]["name"] == "outlook-local", f"launcher starts the server from a {where}")
         finally:
             c.close()
         payload = json.dumps({"tool_name": "mcp__plugin_outlook-local_outlook__delete_mail", "tool_input": {"ids": []}})
-        out = subprocess.run(launch_command("hook", shell, root), cwd=launch_cwd(root), input=payload, capture_output=True,
-                             text=True, encoding="utf-8", errors="replace", timeout=60)
-        t.check('"ask"' in out.stdout, f"hook runs from a {where}", out.stdout[-200:] + out.stderr[-300:])
-    # A plugin folder that cannot be opened fails with an error and no JSON on stdout: no MCP answer,
-    # no hook decision. (The server cannot start then either, so no Outlook tool exists to call.)
-    missing = "/nonexistent/outlook-local" if ON_WSL else r"C:\nonexistent\outlook-local"
-    for kind in ("mcp", "hook"):
-        out = subprocess.run(launch_command(kind, shell, missing), cwd=launch_cwd(), input="", capture_output=True,
-                             text=True, encoding="utf-8", errors="replace", timeout=60)
-        # PowerShell prints its banner or usage there, but never a JSON message. Through WSL interop the
-        # exit code of Windows PowerShell 5.1 for a missing -File (0xFFFD0000) arrives as 0.
-        failed = out.returncode != 0 or (ON_WSL and 'does not exist' in out.stderr + out.stdout)
-        t.check(failed and not any(x.lstrip().startswith('{"') for x in out.stdout.splitlines()), f"{kind} fails cleanly when the plugin folder is missing",
-                out.stdout[-200:] + out.stderr[-200:])
+        out = subprocess.run(launch_command("hook", shell, root), input=payload, capture_output=True, text=True,
+                             encoding="utf-8", errors="replace", timeout=60)
+        t.check('"ask"' in out.stdout, f"launcher runs the hook from a {where}", out.stdout[-200:] + out.stderr[-300:])
+    missing = "/nonexistent/outlook-local" if ON_WSL else "C:\\nonexistent\\outlook-local"
+    out = subprocess.run(launch_command("mcp", shell, missing), input="", capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", timeout=60)
+    t.check(out.returncode != 0 and not out.stdout.strip(), "launcher fails cleanly when the plugin folder is missing",
+            out.stdout[-200:] + out.stderr[-200:])
+    # The hook must fail closed: a hook that cannot start still answers "ask".
+    payload = json.dumps({"tool_name": "mcp__plugin_outlook-local_outlook__send_mail",
+                          "tool_input": {"confirm": True, "draft_id": "0000|0000"}})
+    started = time.time()
+    out = subprocess.run(launch_command("hook", shell, missing), input=payload, capture_output=True, text=True,
+                         encoding="utf-8", errors="replace", timeout=60)
+    try:
+        decision = json.loads(out.stdout)["hookSpecificOutput"]
+    except (ValueError, KeyError, TypeError):
+        decision = {}
+    t.check(out.returncode == 0 and decision.get("permissionDecision") == "ask"
+            and "could not start" in decision.get("permissionDecisionReason", ""),
+            f"hook asks when its launcher cannot find the plugin ({time.time() - started:.1f} s)",
+            out.stdout[-300:] + out.stderr[-300:])
 
 
 def static_checks(t, manifest):
@@ -358,19 +366,17 @@ def static_checks(t, manifest):
             hit = re.fullmatch(entry["matcher"], prefix + tool) is not None
             t.check(hit is (tool in HOOKED), f"hook matcher {'covers' if tool in HOOKED else 'skips'} {prefix}{tool}")
     t.check(entry["hooks"][0]["timeout"] >= 20, "hook timeout leaves room for the 8 s lookup")
-    # Exec form with -File and a literal ${CLAUDE_PLUGIN_ROOT} path: the form the Claude directory accepts.
+    # Exec form (command + args): no shell, so the launcher works the same under Git Bash, PowerShell and bash.
     mcp = json.loads((ROOT / ".mcp.json").read_text(encoding="utf-8"))["mcpServers"]["outlook"]
-    ps_args = ["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"]
-    for name, spec, script in (("server", mcp, "server/outlook-mcp.ps1"),
-                               ("hook", entry["hooks"][0], "hooks/confirm-send.ps1")):
-        t.check(spec.get("command") == "powershell.exe" and spec.get("args") == ps_args + ["${CLAUDE_PLUGIN_ROOT}/" + script],
-                f"{name} starts its script directly with Windows PowerShell (-File)")
-    t.check("engines" not in manifest, "plugin.json has only fields Claude Code reads")
-    hook_text = HOOK.read_text(encoding="ascii")
-    t.check(not re.search(r"(?i)allow|approve", hook_text) and chr(92) + "x" not in hook_text,
-            "hook text never says allow/approve and has no backslash-x escapes (directory check)")
-    long_lines = [i + 1 for i, line in enumerate(SERVER.read_text(encoding="ascii").splitlines()) if len(line) > 200]
-    t.check(not long_lines, "server has no line over 200 characters (directory check)", str(long_lines))
+    for name, spec in (("server", mcp), ("hook", entry["hooks"][0])):
+        t.check(spec.get("command") == "powershell.exe" and isinstance(spec.get("args"), list),
+                f"{name} starts in exec form with Windows PowerShell")
+        t.check(all(a.isascii() for a in spec.get("args", [])), f"{name} launcher is ASCII")
+    gen = subprocess.run([sys.executable, str(ROOT.parent.parent / "tools" / "gen-launch.py"), "--check"],
+                         capture_output=True, text=True)
+    t.check(gen.returncode == 0, ".mcp.json and hooks.json match tools/gen-launch.py", gen.stdout + gen.stderr)
+    t.check(manifest.get("engines", {}).get("claude-code", "").startswith(">="),
+            "plugin.json states the minimum Claude Code version (hook exec form)")
     market = json.loads((ROOT.parent.parent / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
     t.check(market["plugins"][0]["version"] == manifest["version"], "marketplace version matches plugin.json")
     mcpb = ROOT.parent.parent / "mcpb" / "manifest.json"

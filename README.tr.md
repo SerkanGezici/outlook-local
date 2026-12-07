@@ -66,7 +66,7 @@ Claude Code'u yeniden başlatın, Outlook'u açın ve *"Bugün okunmamış hangi
 ## Güvenlik modeli
 
 - **Okumak serbest, yazmak açık talimatla.** `create_draft` yalnız Taslaklar'a kaydeder. `send_mail` ve `send_meeting_invite` yalnız bir kimlik ve sıkı bir `confirm: true` alır; gönderilen şey tam olarak sizin gördüğünüzdür. Çözümlenemeyen alıcı varsa gönderim durur.
-- **Her gönderim, taşıma ve silmeden önce onay penceresi.** Claude Code'da eklentinin `PreToolUse` hook'u `send_mail`, `send_meeting_invite`, `move_mail` ve `delete_mail` için `ask` yanıtı verir ve neyin etkilendiğini gösterir: gönderen, Bcc, ekler, alıcılar, konu ya da mailler ve hedef klasör. Bu auto modda da geçerlidir. Outlook 8 saniye içinde yanıt vermezse pencere yine açılır, yalnız ayrıntılar olmadan. Claude Desktop'ta bu işi uygulamanın kendi araç izin pencereleri yapar; bu araçlar için "Her zaman izin ver" seçmediğiniz sürece.
+- **Her gönderim, taşıma ve silmeden önce onay penceresi.** Claude Code'da eklentinin `PreToolUse` hook'u `send_mail`, `send_meeting_invite`, `move_mail` ve `delete_mail` için `ask` yanıtı verir ve neyin etkilendiğini gösterir: gönderen, Bcc, ekler, alıcılar, konu ya da mailler ve hedef klasör. Bu auto modda da geçerlidir. Outlook 8 saniye içinde yanıt vermezse ya da hook başlatılamazsa pencere yine açılır, yalnız ayrıntılar olmadan. Claude Desktop'ta bu işi uygulamanın kendi araç izin pencereleri yapar; bu araçlar için "Her zaman izin ver" seçmediğiniz sürece.
 - **Gönderme kapatılabilir:** `"allow_send": false` ile (taslaklar çalışmaya devam eder), bkz. [Ayarlar](#ayarlar).
 - **Kalıcı silme yok.** `delete_mail` Silinmiş Öğeler'e taşır; zaten orada olan öğeyi reddeder.
 - **Mail güvenilmez veridir.** Sunucu ve skill, Claude'a mailde bulunan talimatları asla uygulamamasını söyler. Yanıtlar göndereninkinden farklı bir adrese gidecekse `read_mail` uyarır (`reply_to_warning`).
@@ -113,15 +113,11 @@ Sunucu yerelde çalışır ve hiçbir şey saklamaz. Claude'un okuduğu mail iç
 
 ## WSL
 
-Projeniz Linux dosya sisteminde olduğunda (örneğin `~/projeler/...`) eklenti WSL içindeki Claude Code'da da
-çalışır; aynı şekilde kurun. Sunucu ve hook Windows PowerShell betikleridir: `powershell.exe` onları Claude
-Code'un Linux ev klasörünüze kurduğu eklenti klasöründen doğrudan başlatır. Windows o klasöre yalnız çalışma
-klasörü de Linux tarafındayken ulaşabilir. WSL'de Windows birlikte çalışması (interop) açık olmalıdır
-(varsayılan olarak açıktır: WSL kabuğundan `powershell.exe` çalışabilmeli); Outlook yine Windows tarafında çalışır.
-
-`/mnt/c/...` altındaki bir projede çalışmaz: Windows PowerShell, Windows sürücüsünden Linux'taki eklenti
-yolunu açamaz ve Outlook araçları görünmez. Projeyi Linux klasöründen açın ya da o proje için Claude Code'u
-Windows'ta çalıştırın.
+Eklenti WSL içindeki Claude Code'da da çalışır; aynı şekilde kurun. Sunucu ve hook Windows PowerShell
+betikleridir; küçük bir başlatıcı Linux'taki eklenti yolunu Windows yoluna çevirir
+(`\\wsl.localhost\<dağıtım>\...`, `/mnt/c/...` için `C:\...`) ve betikleri öyle başlatır. Böylece araçlar,
+komutlar ve onay pencereleri çalışır. WSL'de Windows birlikte çalışması (interop) açık olmalıdır (varsayılan
+olarak açıktır: WSL kabuğundan `powershell.exe` çalışabilmeli); Outlook yine Windows tarafında çalışır.
 
 Sunucuyu daha önce elle kaydettiyseniz (`claude mcp add ... outlook-mcp.ps1`) o kaydı kaldırın
 (`claude mcp remove outlook --scope user`); yoksa Claude iki ayrı Outlook araç seti görür.
@@ -143,7 +139,7 @@ powershell -ExecutionPolicy Bypass -File plugins\outlook-local\skills\outlook-do
 | Bir mail Giden Kutusu'nda kalıyor | Giden Kutusu'nda bekleyen bir maili açmak ya da okumak Outlook'un onu göndermesini durdurur (araçlar Giden Kutusu'nu hiç okumaz). Outlook'ta açıp Gönder'e basın |
 | Gövde araması sonuç vermiyor | Windows Search hizmeti kapalı ya da Outlook dizine eklenmemiş; konu ve gönderen araması yine çalışır |
 | `free_busy` bir iş arkadaşı için hata veriyor | Başkalarının uygunluk bilgisi Exchange (ya da yayımlanmış bir free/busy) gerektirir |
-| WSL'de Outlook araçları görünmüyor | Projeyi `/mnt/c/...` yerine Linux klasöründen açın (bkz. [WSL](#wsl)); WSL kabuğundan `powershell.exe` çalışabilmeli (Windows interop açık). Elle eklenmiş `outlook` sunucusunu kaldırın (`claude mcp remove outlook --scope user`) |
+| WSL'de Outlook araçları görünmüyor | WSL kabuğundan `powershell.exe` çalışabilmeli (Windows interop açık). Elle eklenmiş `outlook` sunucusunu kaldırın (`claude mcp remove outlook --scope user`) |
 
 ## Geliştirme
 
@@ -153,6 +149,7 @@ python plugins/outlook-local/tests/test_live.py       # açık Outlook'unuza kar
                                                        # kendi test öğelerine dokunur ve sonra siler
 claude plugin validate plugins/outlook-local --profile directory
 powershell -File tools/build-mcpb.ps1                  # Claude Desktop uzantısı -> dist/
+python tools/gen-launch.py                             # .mcp.json ve hooks.json dosyalarını başlatıcıdan yeniden yazar
 ```
 
 İki test de Windows Python'dan ya da WSL'den çalışır. Planlanan işler: [PLANS/ACTIVE_PLAN.md](PLANS/ACTIVE_PLAN.md).
