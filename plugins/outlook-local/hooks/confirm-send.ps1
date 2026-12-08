@@ -28,7 +28,18 @@ $lookup = {
     }
     function Limit([string]$s, [int]$n) { if ($s.Length -gt $n) { $s.Substring(0, $n) + '...' } else { $s } }
     # One line of text: line breaks in a subject or name must not look like further fields of this summary.
-    function Flat([string]$s) { ($s -replace '[\x00-\x1F\x7F\u2028\u2029]+', ' ').Trim() }
+    # Also drops invisible format and bidi characters (\p{Cf}) and the summary's own delimiters (" and |),
+    # so mail text cannot fake a field or reorder what the user reads.
+    function Flat([string]$s) { (($s -replace '[\x00-\x1F\x7F\u2028\u2029\p{Cf}]+', ' ') -replace '"', "'" -replace '\|', '/').Trim() }
+    # A recipient list is never cut silently: what does not fit is counted.
+    function Fit($items, [int]$n) {
+        $items = @($items); $shown = @(); $len = 0
+        foreach ($i in $items) { if ($shown.Count -and $len + $i.Length -gt $n) { break }; $shown += $i; $len += $i.Length + 2 }
+        $more = $items.Count - $shown.Count
+        $text = $shown -join '; '
+        if ($more) { $text += " ... and $more more ($($items.Count) in total, check them in Outlook)" }
+        return $text
+    }
     function Smtp($r) {
         try { $ex = $r.AddressEntry.GetExchangeUser(); if ($ex -and $ex.PrimarySmtpAddress) { return [string]$ex.PrimarySmtpAddress } } catch { }
         return [string]$r.Address
@@ -39,10 +50,13 @@ $lookup = {
         $out = @()
         foreach ($r in $recipients) {
             if ($type -and $r.Type -ne $type) { continue }
-            $name = Flat $r.Name; $addr = Flat (Smtp $r)
+            # The name is shortened on its own and loses the list's delimiters; the address is always shown whole.
+            $raw = Flat $r.Name; $addr = Flat (Smtp $r)
+            $name = Limit ($raw -replace '[<>;]', ' ') 60
             $mark = ''
-            if ($name -match '@' -and $addr -and $name -notmatch [regex]::Escape($addr)) { $mark = ' [NAME DIFFERS FROM ADDRESS]' }
-            if (-not $addr) { $out += "$name [ADDRESS NOT RESOLVED]"; continue }
+            if ($raw -match '@' -and $addr -and $raw -notmatch [regex]::Escape($addr)) { $mark = ' [NAME DIFFERS FROM ADDRESS]' }
+            if ($addr -match '[^\x20-\x7E]') { $mark += ' [NON-ASCII ADDRESS]' }
+            if (-not $addr) { $out += "$(Limit ($raw -replace ';', ',') 120) [ADDRESS NOT RESOLVED]"; continue }
             $out += if ($name -and $name -ne $addr) { "$name <$addr>$mark" } else { "$addr$mark" }
         }
         return $out
@@ -56,11 +70,12 @@ $lookup = {
             $parts = @()
             try { $parts += 'From: ' + $m.SendUsingAccount.SmtpAddress } catch { }
             $bcc = @(Who $m.Recipients 3); $to = @(Who $m.Recipients 1); $cc = @(Who $m.Recipients 2)
-            if ($bcc.Count) { $parts += 'BCC: ' + (Limit ($bcc -join '; ') 300) }
-            if ($atts.Count) { $parts += 'Attachments: ' + (Limit (Flat ($atts -join ', ')) 200) }
+            if ($bcc.Count) { $parts += "BCC ($($bcc.Count)): " + (Fit $bcc 300) }
+            if ($atts.Count) { $parts += "Attachments ($($atts.Count)): " + (Fit @(foreach ($f in $atts) { Flat $f }) 200) }
+            $parts += "To ($($to.Count)): " + (Fit $to 300)
+            if ($cc.Count) { $parts += "CC ($($cc.Count)): " + (Fit $cc 200) }
+            # Mail text last, quoted: it is untrusted.
             $parts += 'Subject: "' + (Limit (Flat $m.Subject) 150) + '"'
-            $parts += 'To: ' + (Limit ($to -join '; ') 300)
-            if ($cc.Count) { $parts += 'CC: ' + (Limit ($cc -join '; ') 200) }
             $body = Limit (Flat $m.Body) 200
             if ($body) { $parts += 'Body: "' + $body + '"' }
             return ($parts -join ' | ')
@@ -68,7 +83,7 @@ $lookup = {
         'send_meeting_invite$' {
             $e = Get-OlItem ([string]$toolInput['event_id'])
             $who = @(Who $e.Recipients 0)
-            return "Meeting: `"$(Limit (Flat $e.Subject) 150)`" | $($e.Start) | Invitees: $(Limit ($who -join '; ') 400)"
+            return "Start: $($e.Start) | Invitees ($($who.Count)): $(Fit $who 400) | Meeting: `"$(Limit (Flat $e.Subject) 150)`""
         }
         '(move_mail|delete_mail)$' {
             $ids = @($toolInput['ids'])

@@ -314,7 +314,8 @@ def run(t, shell):
                 why = json.loads(out.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
             except (ValueError, KeyError):
                 why = out.stdout[-300:] + out.stderr[-300:]
-            t.check(f"<{me.lower()}>" in why.lower() or f"To: {me}".lower() in why.lower(), "hook shows To by address", why)
+            t.check(f"<{me.lower()}>" in why.lower() or f"To (1): {me}".lower() in why.lower(), "hook shows To by address", why)
+            t.check("CC (1): boss@example.invalid" in why, "hook counts recipients by type", why)
             t.check('Subject: "[MCP TEST] hook To: fake@example.invalid"' in why, "hook keeps the subject on one quoted line", why)
             t.check("boss@example.invalid" in why and ("NOT RESOLVED" in why or "DIFFERS" in why), "hook marks a spoofed name", why)
             t.check('Body: "hook preview' in why, "hook shows a body preview", why)
