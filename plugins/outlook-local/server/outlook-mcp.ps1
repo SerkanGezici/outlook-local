@@ -7,7 +7,7 @@
   Settings live in %USERPROFILE%\.outlook-mcp (override with OUTLOOK_MCP_HOME):
     DISABLED     kill switch: while this file exists every tool call is refused.
     config.json  {"read_only": true, "allow_send": false, "attachment_roots": ["C:\\..."], "save_root": "C:\\..."}
-                 read_only hides every write tool; allow_send=false hides only send_mail and
+                 read_only hides every write tool (save_attachments too: it writes files); allow_send=false hides only send_mail and
                  send_meeting_invite (drafts, organising and the calendar keep working).
                  Anything unexpected in it (bad JSON, unknown key, wrong type) means read-only.
   OUTLOOK_MCP_READ_ONLY=1 forces read-only, OUTLOOK_MCP_ALLOW_SEND=false switches sending off,
@@ -28,7 +28,7 @@ $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 
-$ServerVersion = '1.3.2'
+$ServerVersion = '1.3.3'
 $IsPS7 = $PSVersionTable.PSVersion.Major -ge 7
 if (-not $IsPS7) { Add-Type -AssemblyName System.Web.Extensions }
 $JsonHasDateKind = $IsPS7 -and (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
@@ -55,7 +55,8 @@ $DefaultAttachmentRoots = @(
     (Join-Path $UserHome 'Downloads')
 )
 $DefaultSaveRoot = Join-Path $UserHome 'Downloads\outlook-mcp'
-$WriteTools = @('create_draft', 'send_mail', 'mark_mail', 'move_mail', 'delete_mail', 'create_event', 'send_meeting_invite')
+# save_attachments writes files to disk, so read-only hides and refuses it too.
+$WriteTools = @('create_draft', 'send_mail', 'mark_mail', 'move_mail', 'delete_mail', 'create_event', 'send_meeting_invite', 'save_attachments')
 $MaxIds = 50
 $MySessionId = (Get-Process -Id $PID).SessionId
 

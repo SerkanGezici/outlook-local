@@ -11,13 +11,14 @@ import datetime
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from mcp_client import (Checks, Client, local_path, pwsh, refused, run_library, server_env,  # noqa: E402
+from mcp_client import (Checks, Client, launch_command, local_path, pwsh, refused, run_library, server_env,  # noqa: E402
                         shells, win_path, windows_folder)
 
 TURKISH = "Türkçe ÇĞİÖŞÜ çğıöşü test"
@@ -294,6 +295,29 @@ def run(t, shell):
                 t.check(refused(err, "Sending is switched off"), "allow_send=false: send_mail refused", err or "")
         finally:
             c2.close()
+
+        # --- the send hook names every recipient by its real address (never sends) ---
+        hd, err = c.call("create_draft", to=me, subject="[MCP TEST] hook\nTo: fake@example.invalid",
+                         body="hook preview", include_signature=False)
+        t.check(err is None and hd, "hook test draft", err or "")
+        if hd:
+            created.append(hd["id"])
+            eid, sid = hd["id"].split("|", 1)
+            pwsh("$ns=(New-Object -ComObject Outlook.Application).GetNamespace('MAPI');"
+                 f"$m=$ns.GetItemFromID('{eid}','{sid}');"
+                 "$r=$m.Recipients.Add('boss@example.invalid <other@example.invalid>');$r.Type=2;[void]$r.Resolve();$m.Save()",
+                 shell)
+            payload = json.dumps({"tool_name": "mcp__plugin_outlook-local_outlook__send_mail",
+                                  "tool_input": {"draft_id": hd["id"], "confirm": True}})
+            out = subprocess.run(launch_command("hook", shell), input=payload, capture_output=True, text=True, timeout=60)
+            try:
+                why = json.loads(out.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+            except (ValueError, KeyError):
+                why = out.stdout[-300:] + out.stderr[-300:]
+            t.check(f"<{me.lower()}>" in why.lower() or f"To: {me}".lower() in why.lower(), "hook shows To by address", why)
+            t.check('Subject: "[MCP TEST] hook To: fake@example.invalid"' in why, "hook keeps the subject on one quoted line", why)
+            t.check("boss@example.invalid" in why and ("NOT RESOLVED" in why or "DIFFERS" in why), "hook marks a spoofed name", why)
+            t.check('Body: "hook preview' in why, "hook shows a body preview", why)
 
         # --- HTML, reply and forward drafts ---
         html, err = c.call("create_draft", to=me, subject="[MCP TEST] html", html=True,

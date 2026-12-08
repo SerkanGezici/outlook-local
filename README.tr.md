@@ -92,7 +92,7 @@ Ayarlar `%USERPROFILE%\.outlook-mcp\` klasöründedir ve her çağrıda yeniden 
 ```
 
 - `allow_send`: `false` yalnız `send_mail` ve `send_meeting_invite` araçlarını gizler ve reddeder. Claude yine taslak hazırlar, mailleri düzenler, randevu ve toplantı oluşturur; göndermeyi siz Outlook'tan yaparsınız. Varsayılan `true`.
-- `read_only`: yazan bütün araçları gizler ve reddeder (taslak, gönderme, işaretleme, taşıma, silme, takvim değişikliği).
+- `read_only`: yazan bütün araçları gizler ve reddeder (taslak, gönderme, işaretleme, taşıma, silme, takvim değişikliği, ek kaydetme).
 - `attachment_roots`: `create_draft` ile eklenebilecek dosyaların klasörleri. Varsayılan Belgeler, Masaüstü ve İndirilenler'in yerine geçer.
 - `save_root`: `save_attachments` çağrısının yazdığı yer. Varsayılan `Downloads\outlook-mcp`.
 - `config.json`'da **beklenmeyen bir şey** varsa sunucu salt-okumaya geçer ve hata mesajında nedenini söyler. Örnekler: geçersiz JSON, bilinmeyen ya da yanlış yazılmış anahtar, yanlış tip, ağ yolu, bütün bir sürücü.

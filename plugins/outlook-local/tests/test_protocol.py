@@ -20,9 +20,9 @@ from mcp_client import (HOOK, ON_WSL, ROOT, SERVER, Checks, Client, launch_comma
                         refused, run_library, server_env, shells, win_path)
 
 READ_TOOLS = {"list_folders", "list_accounts", "list_mail", "search_mail", "read_mail", "get_thread",
-              "search_contacts", "save_attachments", "list_calendars", "list_calendar", "free_busy"}
+              "search_contacts", "list_calendars", "list_calendar", "free_busy"}
 WRITE_TOOLS = {"create_draft", "send_mail", "mark_mail", "move_mail", "delete_mail", "create_event",
-               "send_meeting_invite"}
+               "send_meeting_invite", "save_attachments"}
 SEND_TOOLS = {"send_mail", "send_meeting_invite"}
 HOOKED = {"send_mail", "send_meeting_invite", "move_mail", "delete_mail"}
 DESTRUCTIVE = {"send_mail", "send_meeting_invite", "delete_mail"}
@@ -88,7 +88,7 @@ def protocol_checks(t, shell, manifest):
             t.check(set(tools) == READ_TOOLS | WRITE_TOOLS, "tools/list", str(sorted(tools)))
             for name, tool in tools.items():
                 ann = tool.get("annotations", {})
-                ok = (ann.get("title") and ann.get("readOnlyHint") is (name in READ_TOOLS - {"save_attachments"})
+                ok = (ann.get("title") and ann.get("readOnlyHint") is (name in READ_TOOLS)
                       and ann.get("destructiveHint") is (name in DESTRUCTIVE))
                 t.check(ok, f"{name} annotations", json.dumps(ann))
             mcpb = ROOT.parent.parent / "mcpb" / "manifest.json"

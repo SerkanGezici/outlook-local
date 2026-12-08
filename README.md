@@ -92,7 +92,7 @@ Settings live in `%USERPROFILE%\.outlook-mcp\` and are read on every call:
 ```
 
 - `allow_send`: `false` hides and refuses `send_mail` and `send_meeting_invite` only. Claude still drafts, organises mail and creates appointments and meetings; you send them yourself from Outlook. Default `true`.
-- `read_only`: hides and refuses every write tool (drafts, sending, mark, move, delete, calendar changes).
+- `read_only`: hides and refuses every write tool (drafts, sending, mark, move, delete, calendar changes, saving attachments).
 - `attachment_roots`: folders `create_draft` may attach files from (replaces the default Documents, Desktop, Downloads).
 - `save_root`: where `save_attachments` writes (default `Downloads\outlook-mcp`).
 - **Anything unexpected** in `config.json` (invalid JSON, an unknown or misspelled key, a wrong type, a network path, a whole drive) switches to read-only and the error message says why.

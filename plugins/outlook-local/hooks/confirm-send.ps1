@@ -27,6 +27,26 @@ $lookup = {
         return $ns.GetItemFromID($p[0])
     }
     function Limit([string]$s, [int]$n) { if ($s.Length -gt $n) { $s.Substring(0, $n) + '...' } else { $s } }
+    # One line of text: line breaks in a subject or name must not look like further fields of this summary.
+    function Flat([string]$s) { ($s -replace '[\x00-\x1F\x7F\u2028\u2029]+', ' ').Trim() }
+    function Smtp($r) {
+        try { $ex = $r.AddressEntry.GetExchangeUser(); if ($ex -and $ex.PrimarySmtpAddress) { return [string]$ex.PrimarySmtpAddress } } catch { }
+        return [string]$r.Address
+    }
+    # Every recipient as Name <address>, by type: a display name can claim any address, so the real one is shown,
+    # and a name that holds a different address is marked.
+    function Who($recipients, [int]$type) {
+        $out = @()
+        foreach ($r in $recipients) {
+            if ($type -and $r.Type -ne $type) { continue }
+            $name = Flat $r.Name; $addr = Flat (Smtp $r)
+            $mark = ''
+            if ($name -match '@' -and $addr -and $name -notmatch [regex]::Escape($addr)) { $mark = ' [NAME DIFFERS FROM ADDRESS]' }
+            if (-not $addr) { $out += "$name [ADDRESS NOT RESOLVED]"; continue }
+            $out += if ($name -and $name -ne $addr) { "$name <$addr>$mark" } else { "$addr$mark" }
+        }
+        return $out
+    }
 
     switch -Regex ($tool) {
         'send_mail$' {
@@ -35,17 +55,20 @@ $lookup = {
             # Bcc, attachments and sender first: a long To list must not push them out of view.
             $parts = @()
             try { $parts += 'From: ' + $m.SendUsingAccount.SmtpAddress } catch { }
-            if ($m.BCC) { $parts += 'BCC: ' + (Limit $m.BCC 200) }
-            if ($atts.Count) { $parts += 'Attachments: ' + (Limit ($atts -join ', ') 200) }
-            $parts += 'Subject: ' + (Limit $m.Subject 150)
-            $parts += 'To: ' + (Limit $m.To 200)
-            if ($m.CC) { $parts += 'CC: ' + (Limit $m.CC 150) }
+            $bcc = @(Who $m.Recipients 3); $to = @(Who $m.Recipients 1); $cc = @(Who $m.Recipients 2)
+            if ($bcc.Count) { $parts += 'BCC: ' + (Limit ($bcc -join '; ') 300) }
+            if ($atts.Count) { $parts += 'Attachments: ' + (Limit (Flat ($atts -join ', ')) 200) }
+            $parts += 'Subject: "' + (Limit (Flat $m.Subject) 150) + '"'
+            $parts += 'To: ' + (Limit ($to -join '; ') 300)
+            if ($cc.Count) { $parts += 'CC: ' + (Limit ($cc -join '; ') 200) }
+            $body = Limit (Flat $m.Body) 200
+            if ($body) { $parts += 'Body: "' + $body + '"' }
             return ($parts -join ' | ')
         }
         'send_meeting_invite$' {
             $e = Get-OlItem ([string]$toolInput['event_id'])
-            $who = @(foreach ($r in $e.Recipients) { $r.Name })
-            return "Meeting: $(Limit $e.Subject 150) | $($e.Start) | Invitees: $(Limit ($who -join ', ') 300)"
+            $who = @(Who $e.Recipients 0)
+            return "Meeting: `"$(Limit (Flat $e.Subject) 150)`" | $($e.Start) | Invitees: $(Limit ($who -join '; ') 400)"
         }
         '(move_mail|delete_mail)$' {
             $ids = @($toolInput['ids'])
