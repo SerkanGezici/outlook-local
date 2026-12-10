@@ -256,6 +256,26 @@ def unit_checks(t, shell):
             and "mails 4, 5 are one thread ('imap')" in res["hint"] and res["none"] is None,
             "thread_hint groups mails by conversation", json.dumps(res)[:300])
 
+    # Format-UnreadHint: list_mail unread_only with no result names where unread mail is (never a silent 0).
+    others = [{"folder": f"Store/F{i}", "unread": 20 - i} for i in range(12)]
+    res = run_library(shell, """
+        $o = @(foreach ($x in $data) { [ordered]@{ folder = $x.folder; unread = $x.unread } })
+        [ordered]@{ none = Format-UnreadHint 0 $false @(); old = Format-UnreadHint 3 $true @()
+                    filter = Format-UnreadHint 3 $false @(); others = Format-UnreadHint 0 $false $o
+                    one = Format-UnreadHint 0 $false @($o[0]) }""", others)
+    t.check(res["none"] == "No unread mail in any mail folder." and "3 unread mails older than since_days" in res["old"]
+            and "search_mail read:no" in res["filter"]
+            and "Store/F0 (20); Store/F1 (19)" in res["others"] and "and 2 more folders" in res["others"]
+            and "Store/F10" not in res["others"] and "more folders" not in res["one"]
+            and "list_mail folder=<path>" in res["one"], "list_mail unread hint names other folders", json.dumps(res)[:400])
+
+    # Get-ItemById: a text that is no Outlook id is refused with a hint, before Outlook is asked.
+    res = run_library(shell, """
+        @(foreach ($id in $data) { try { Get-ItemById $id; 'no error' } catch { $_.Exception.Message } })""",
+                      ["subject line", "00AB|xyz", "00AB 00CD"])
+    t.check(len(res) == 3 and all(r.startswith("id not found: it is not an Outlook id.") and "list_mail" in r for r in res),
+            "Get-ItemById refuses a non-id with a copy hint", json.dumps(res)[:400])
+
     # Get-Config: anything unexpected means read-only.
     with tempfile.TemporaryDirectory() as tmp:
         cases = []

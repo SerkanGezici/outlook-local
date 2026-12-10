@@ -2,7 +2,7 @@
   "manifest_version": "0.2",
   "name": "outlook-local",
   "display_name": "Outlook (local, classic)",
-  "version": "1.3.5",
+  "version": "1.3.6",
   "description": "Read, search and draft mail and use the calendar in your local classic Outlook for Windows. No cloud, no Microsoft 365 admin consent.",
   "long_description": "Talks to the classic Outlook that is open on your Windows PC over COM, with every account in your profile (Exchange, Microsoft 365, IMAP, POP). Sending only works for a saved draft with an explicit confirm flag; mail content is treated as untrusted. Not affiliated with Microsoft. Requires classic Outlook running; the new Outlook (olk.exe) is not supported.",
   "author": {

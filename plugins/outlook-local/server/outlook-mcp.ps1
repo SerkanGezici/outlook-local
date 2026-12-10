@@ -28,7 +28,7 @@ $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 
-$ServerVersion = '1.3.5'
+$ServerVersion = '1.3.6'
 $IsPS7 = $PSVersionTable.PSVersion.Major -ge 7
 if (-not $IsPS7) { Add-Type -AssemblyName System.Web.Extensions }
 $JsonHasDateKind = $IsPS7 -and (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
@@ -214,12 +214,18 @@ function Get-ItemId($item) {
     return [string]$item.EntryID
 }
 
+$IdHelp = "Copy the id exactly as list_mail, search_mail or get_thread returned it (both hex parts around '|'); " +
+    'a moved mail gets a new id.'
 function Get-ItemById([string]$id) {
     if (-not $id) { throw "id is required" }
+    $parts = $id.Trim().Split('|', 2)
+    foreach ($p in $parts) { if ($p -notmatch '^[0-9A-Fa-f]+$') { throw "id not found: it is not an Outlook id. $IdHelp" } }
     $ns = Get-Namespace
-    $parts = $id.Split('|', 2)
-    if ($parts.Count -eq 2) { return $ns.GetItemFromID($parts[0], $parts[1]) }
-    return $ns.GetItemFromID($parts[0])
+    # A wrong or cut id gives only "The information store could not be opened" or "Could not open the item".
+    try {
+        if ($parts.Count -eq 2) { return $ns.GetItemFromID($parts[0], $parts[1]) }
+        return $ns.GetItemFromID($parts[0])
+    } catch { throw "id not found (Outlook: $($_.Exception.Message.Trim())). $IdHelp" }
 }
 
 function Get-SenderSmtp($item) {
@@ -481,7 +487,49 @@ function Invoke-ListMail($a) {
     }
     $hint = Get-ThreadHint $out
     if ($hint) { $result['thread_hint'] = $hint }
+    if ((Get-Arg $a 'unread_only' $false) -and $offset -eq 0 -and -not $out.Count) {
+        $result['hint'] = Format-UnreadHint ([int](Get-Prop $folder 'UnReadItemCount')) ([bool]$sinceDays) (Get-UnreadFolders $folder)
+    }
     return $result
+}
+
+function Get-UnreadFolders($skipFolder) {
+    # Mail folders of every store with unread mail, except $skipFolder and the Outbox. UnReadItemCount opens no item.
+    $skipId = Get-Prop $skipFolder 'EntryID'
+    $found = [System.Collections.Generic.List[object]]::new()
+    $stack = [System.Collections.Generic.Stack[object]]::new()
+    foreach ($store in (Get-Namespace).Folders) { $stack.Push($store) }
+    $visited = 0
+    while ($stack.Count -and $visited -lt 1000) {
+        $f = $stack.Pop()
+        $visited++
+        $n = [int](Get-Prop $f 'UnReadItemCount')
+        if ($n -gt 0 -and (Get-Prop $f 'DefaultItemType') -eq $OlMailItem -and (Get-Prop $f 'EntryID') -ne $skipId -and
+            -not (Test-IsOutbox $f)) {
+            $found.Add([ordered]@{ folder = Get-FolderPath $f; unread = $n })
+        }
+        $children = Get-Prop $f 'Folders'
+        if ($children) { foreach ($c in $children) { $stack.Push($c) } }
+    }
+    return , @($found | Sort-Object { $_['unread'] } -Descending)
+}
+
+function Format-UnreadHint([int]$hereUnread, [bool]$sinceSet, $others) {
+    # list_mail unread_only found nothing: say where unread mail is, so a client does not report "none" or guess.
+    $parts = [System.Collections.Generic.List[string]]::new()
+    if ($hereUnread -gt 0 -and $sinceSet) { $parts.Add("This folder has $hereUnread unread mails older than since_days.") }
+    elseif ($hereUnread -gt 0) {
+        $parts.Add("Outlook counts $hereUnread unread mails here but the unread filter found none; try search_mail read:no.")
+    }
+    $others = @($others)
+    if ($others.Count) {
+        $top = @($others | Select-Object -First 10 | ForEach-Object { "$($_['folder']) ($($_['unread']))" })
+        $more = if ($others.Count -gt 10) { " and $($others.Count - 10) more folders" } else { '' }
+        $parts.Add("Unread mail in other folders: $($top -join '; ')$more. List one with list_mail folder=<path> " +
+            'unread_only=true and say which folder each mail is from.')
+    }
+    if (-not $parts.Count) { return 'No unread mail in any mail folder.' }
+    return ($parts -join ' ')
 }
 
 function Get-ThreadHint($mails) {
@@ -1437,7 +1485,8 @@ $Tools = @(
     @{
         name = 'list_mail'
         description = 'List the newest mails in a folder (newest first). Returns ids for read_mail. Page with offset/next_offset. ' +
-            'Mails sharing conversation_id (or conversation_topic when the id is empty) are one thread.'
+            'Mails sharing conversation_id (or conversation_topic when the id is empty) are one thread. ' +
+            'unread_only with no result adds hint: the folders that do have unread mail.'
         annotations = New-ReadAnnotations 'List mails'
         inputSchema = @{ type = 'object'; properties = [ordered]@{
             folder      = @{ type = 'string'; default = 'inbox'; description = 'inbox, sent, drafts, deleted, junk, outbox, or a path like "inbox/Projects" or ' +

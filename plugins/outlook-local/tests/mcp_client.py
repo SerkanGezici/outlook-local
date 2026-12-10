@@ -188,6 +188,25 @@ class Client:
             return None, text
         return json.loads(text), None
 
+    def call_many(self, calls):
+        """Write every tools/call first, then read the answers (what a client does for parallel calls)."""
+        ids = []
+        for name, args in calls:
+            self.next_id += 1
+            ids.append(self.next_id)
+            self.write_raw(json.dumps({"jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
+                                       "params": {"name": name, "arguments": args}}, ensure_ascii=False))
+        answers = {}
+        while len(answers) < len(ids):
+            resp = self.readline()
+            if "id" not in resp:
+                self.notes.append(resp)
+                continue
+            res = resp["result"]
+            text = res["content"][0]["text"]
+            answers[resp["id"]] = (None, text) if res.get("isError") else (json.loads(text), None)
+        return [answers[i] for i in ids]
+
     def close(self):
         self.proc.stdin.close()
         self.proc.wait(timeout=30)

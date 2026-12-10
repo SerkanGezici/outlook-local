@@ -39,6 +39,45 @@ def cleanup(t, created):
             out.stdout[-200:] + out.stderr[-300:])
 
 
+def read_checks(t, c, shell):
+    """Read-only checks: ids from list_mail always open, and an empty unread list says where unread mail is."""
+    # read_mail with valid ids: 10 in a row, then 10 written at once (a client's parallel calls). The server
+    # loop is single-threaded; a failure here would be a real COM problem, not a wrong id.
+    ten, err = c.call("list_mail", folder="inbox", limit=10)
+    ids = [m["id"] for m in (ten or {}).get("mails", [])]
+    if ids:
+        errors = [e for e in (c.call("read_mail", id=i, max_chars=100)[1] for i in ids) if e]
+        t.check(not errors, f"read_mail {len(ids)} times in a row", "; ".join(errors)[:300])
+        errors = [e for _, e in c.call_many([("read_mail", {"id": i, "max_chars": 100}) for i in ids]) if e]
+        t.check(not errors, f"read_mail {len(ids)} calls sent at once", "; ".join(errors)[:300])
+        entry, store = (ids[0].split("|", 1) + [""])[:2]
+        for bad in (entry[:-8] + "|" + store, entry + "|" + store[:-8], "00000000|" + store):
+            _, err = c.call("read_mail", id=bad)
+            t.check(refused(err, "id not found") and "list_mail" in err, "read_mail with a cut id -> copy hint",
+                    err or "no error")
+        _, err = c.call("read_mail", id=f" {ids[0]} ")
+        t.check(err is None, "read_mail trims spaces around the id", err or "")
+
+    # unread_only with no result names the folders that do have unread mail (never a silent 0).
+    none, err = c.call("list_mail", folder="sent", unread_only=True, limit=5)
+    if none and none["count"] == 0:
+        want = run_library(shell, "Format-UnreadHint ([int](Resolve-Folder 'sent').UnReadItemCount) $false "
+                                  "(Get-UnreadFolders (Resolve-Folder 'sent'))")
+        others = run_library(shell, "Get-UnreadFolders (Resolve-Folder 'sent')")
+        outbox_name = run_library(shell, "(Get-Namespace).GetDefaultFolder(4).Name")
+        t.check(none.get("hint") == want and all(x["unread"] > 0 for x in others)
+                and not any(x["folder"].endswith("/" + outbox_name) for x in others),
+                f"list_mail unread_only 0 -> hint ({len(others)} folders with unread)",
+                json.dumps(none.get("hint"))[:300])
+    else:
+        t.skip("list_mail unread hint", err or "Sent Items has unread mail")
+    unread, err = c.call("list_mail", folder="inbox", unread_only=True, limit=50)
+    hits, err2 = c.call("search_mail", query="read:no", folder="inbox", limit=50)
+    t.check(err is None and err2 is None and (unread["count"] > 0) == (hits["count"] > 0),
+            f"inbox unread: list_mail {unread and unread['count']} and search_mail read:no {hits and hits['count']} agree",
+            (err or err2 or "")[:300])
+
+
 def run(t, shell):
     tag = f"mcp-test-{os.getpid()}-{shell.split('.')[0]}"
     profile_win = windows_folder("UserProfile")
@@ -102,6 +141,8 @@ def run(t, shell):
                 hits, err = c.call("search_mail", query="zz-no-such-" + tag, since_days=60)
                 t.check(err is None and hits["count"] == 0 and hits.get("hint"), "search_mail no match -> hint",
                         err or json.dumps(hits)[:300])
+
+        read_checks(t, c, shell)
 
         sent, err = c.call("list_mail", folder="sent", limit=30)
         me = sent["mails"][0]["from_email"] if sent and sent["count"] else None
