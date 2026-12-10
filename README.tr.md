@@ -133,6 +133,7 @@ powershell -ExecutionPolicy Bypass -File plugins\outlook-local\skills\outlook-do
 | Belirti | Neden ve çözüm |
 |---|---|
 | "Outlook is not running" | Klasik Outlook'u açın; sunucu onu asla başlatmaz. Terminal sunucusunda başka bir kullanıcının Outlook'u sayılmaz |
+| "RPC sunucusu kullanılamıyor" (0x800706BA) ya da "Bilgi deposu açılamadı" | Outlook yeniden başlatıldı ya da bir posta kutusunu henüz açıyordu. Sunucu kendiliğinden yeniden bağlanır ve çağrıyı bir kez tekrarlar (yazma işlemini yalnız henüz hiçbir şey değişmediyse). Sürerse Claude Code'u yeniden başlatın |
 | Yalnız yeni Outlook açık | `olk.exe`'nin COM arayüzü yok. Sağ üstteki "Yeni Outlook" anahtarıyla klasiğe dönün |
 | Outlook "Bir program e-posta adresi bilgilerine erişmeye çalışıyor" diye soruyor | Outlook güncel bir antivirüs göremiyor ya da bir ilke bu uyarıyı zorluyor. Dosya > Seçenekler > Güven Merkezi > Programlı Erişim (yönetici hakkı gerekir; şirket bilgisayarında BT'ye sorun) |
 | "Constrained Language mode" | Bir şirket ilkesi (AppLocker / WDAC) PowerShell'den COM'u engelliyor; yalnız BT değiştirebilir |

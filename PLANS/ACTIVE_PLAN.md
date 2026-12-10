@@ -35,6 +35,8 @@ Status: 🔴 P0 blocking · 🟠 P1 · 🟡 P2 · 🟢 P3 · ✅ done · 💬 op
 
 | ID | Item | Evidence |
 |---|---|---|
+| R-7 | Reconnect after an Outlook restart: the cached COM object is dropped when Outlook's PID changes or a method call fails; 0x800706BA / 0x80010108 / 0x800706BE and "information store could not be opened" reconnect and repeat the call once (GetItemFromID always; a write tool only before `Start-Write`). Protocol tests cover classification, the one retry and the write guard | v1.3.6 |
+| R-6 | read_mail with a wrong or cut id says so with a copy hint; list_mail unread_only with no result gives a `hint` naming folders with unread mail | v1.3.6 |
 | R-5 | WSL launcher restored (owner: the plugin must work for everyone who installs it, also from WSL projects under `/mnt/c`, e.g. the claude-gemini-bridge desktop app). `tools/gen-launch.py` writes `.mcp.json`/`hooks.json` again; v1.2.0's other changes kept | v1.3.0 |
 | R-4 | Directory-ready v1.2.0: server and hook start with `powershell.exe -File ${CLAUDE_PLUGIN_ROOT}/...` (gen-launch launcher removed; WSL now needs a Linux-side project), `engines` dropped, hook text without allow/approve or backslash escapes, server lines <= 200 chars, env reads through one helper. Tests: protocol 332/332 Windows and WSL, live 128/128 | v1.2.0 |
 | REL-1 | Public repo `SerkanGezici/outlook-local` (one clean commit, noreply author); old history kept private in `outlook-local-dev` | 90f194b |

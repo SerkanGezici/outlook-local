@@ -133,6 +133,7 @@ powershell -ExecutionPolicy Bypass -File plugins\outlook-local\skills\outlook-do
 | Symptom | Cause and fix |
 |---|---|
 | "Outlook is not running" | Open classic Outlook; the server never starts it. On a terminal server, another user's Outlook does not count |
+| "RPC server is unavailable" (0x800706BA) or "The information store could not be opened" | Outlook was restarted or was still opening a mailbox. The server reconnects and repeats the call once by itself (a write only if nothing was changed yet). If it stays, restart Claude Code |
 | Only the new Outlook is open | `olk.exe` has no COM API. Switch back with the "New Outlook" toggle |
 | Outlook asks "A program is trying to access e-mail address information" | Outlook cannot see an up-to-date antivirus, or a policy forces the prompt. File > Options > Trust Center > Programmatic Access (needs admin; on a managed PC ask IT) |
 | "Constrained Language mode" | A company policy (AppLocker / WDAC) blocks COM from PowerShell; only IT can change it |

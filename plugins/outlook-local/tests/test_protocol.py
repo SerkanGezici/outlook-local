@@ -269,6 +269,106 @@ def unit_checks(t, shell):
             and "Store/F10" not in res["others"] and "more folders" not in res["one"]
             and "list_mail folder=<path>" in res["one"], "list_mail unread hint names other folders", json.dumps(res)[:400])
 
+    # Test-TransientComError: a dead connection (restarted Outlook) or a store not open yet; nothing else.
+    res = run_library(shell, """
+        $o = [pscustomobject]@{}
+        $o | Add-Member ScriptMethod Boom { throw [System.Runtime.InteropServices.COMException]::new('x', -2147417848) }
+        $wrapped = try { $o.Boom() } catch { $_ }
+        [ordered]@{
+            rpc = Test-TransientComError ([System.Runtime.InteropServices.COMException]::new('The RPC server is unavailable. (Exception from HRESULT: 0x800706BA)', -2147023174))
+            disconnected = Test-TransientComError $wrapped
+            failed = Test-TransientComError ([System.Runtime.InteropServices.COMException]::new('The remote procedure call failed.', -2147023170))
+            store_en = Test-TransientComError ([Exception]::new('The information store could not be opened.'))
+            store_tr = Test-TransientComError ([Exception]::new("Bilgi deposu a$([char]0xE7)$([char]0x131)lamad$([char]0x131)."))
+            not_found = Test-TransientComError ([System.Runtime.InteropServices.COMException]::new('The operation failed. An object could not be found.', -2147221233))
+            plain = Test-TransientComError ([Exception]::new('id is required'))
+        }""")
+    t.check(res == {"rpc": True, "disconnected": True, "failed": True, "store_en": True, "store_tr": True,
+                    "not_found": False, "plain": False}, "transient COM errors are recognised", json.dumps(res))
+
+    # Get-ItemById: a dead connection or "information store could not be opened" reconnects and asks once more.
+    res = run_library(shell, """
+        $st = @{ calls = 0; resets = 0; fail = @() }
+        function Reset-OutlookConnection($why) { $st.resets++ }
+        function Get-Namespace {
+            $ns = [pscustomobject]@{}
+            $ns | Add-Member ScriptMethod GetItemFromID {
+                $st.calls++
+                if ($st.calls -le $st.fail.Count) { throw $st.fail[$st.calls - 1] }
+                'item:' + $args[0]
+            }
+            $ns
+        }
+        $out = [ordered]@{}
+        foreach ($case in @(
+            @('store_once', @('The information store could not be opened.')),
+            @('rpc_once', @('The RPC server is unavailable. (Exception from HRESULT: 0x800706BA)')),
+            @('store_twice', @('The information store could not be opened.', 'The information store could not be opened.')),
+            @('rpc_twice', @('RPC unavailable (0x800706BA)', 'RPC unavailable (0x800706BA)')),
+            @('not_found', @('Could not open the item.')))) {
+            $st.calls = 0; $st.resets = 0; $st.fail = $case[1]
+            $r = try { Get-ItemById '00AB|00CD' } catch { 'ERR ' + $_.Exception.Message }
+            $out[$case[0]] = [ordered]@{ result = $r; calls = $st.calls; resets = $st.resets }
+        }
+        $out""")
+    t.check(res["store_once"] == {"result": "item:00AB", "calls": 2, "resets": 1}
+            and res["rpc_once"] == {"result": "item:00AB", "calls": 2, "resets": 1},
+            "Get-ItemById reconnects once and succeeds", json.dumps(res)[:500])
+    t.check(res["store_twice"]["calls"] == 2 and res["store_twice"]["result"].startswith("ERR id not found")
+            and res["rpc_twice"]["calls"] == 2 and "0x800706BA" in res["rpc_twice"]["result"]
+            and "id not found" not in res["rpc_twice"]["result"]
+            and res["not_found"]["calls"] == 1 and res["not_found"]["resets"] == 0
+            and res["not_found"]["result"].startswith("ERR id not found"),
+            "Get-ItemById tries at most twice; a dead connection is not called a wrong id", json.dumps(res)[:600])
+
+    # Invoke-Tool: a read tool is repeated once after a dead connection; a write tool only if it changed nothing.
+    with tempfile.TemporaryDirectory() as tmp:
+        res = run_library(shell, """
+            $ConfigFile = Join-Path $data.dir 'config.json'; $KillSwitch = Join-Path $data.dir 'DISABLED'
+            $st = @{ runs = 0; resets = 0 }
+            function Reset-OutlookConnection($why) { $st.resets++ }
+            $out = [ordered]@{}
+            foreach ($case in @(
+                @('read_mail', 'read_once', 1, $false, $false), @('read_mail', 'read_twice', 2, $false, $false),
+                @('read_mail', 'read_other', 0, $false, $true),
+                @('move_mail', 'write_before', 1, $false, $false), @('send_mail', 'write_after', 1, $true, $false))) {
+                $st.runs = 0; $st.resets = 0
+                $st.failTimes = $case[2]; $st.started = $case[3]; $st.other = $case[4]
+                $Handlers[$case[0]] = {
+                    param($a)
+                    $st.runs++
+                    if ($st.started) { Start-Write }
+                    if ($st.other) { throw 'id is required' }
+                    if ($st.runs -le $st.failTimes) { throw 'The RPC server is unavailable. (Exception from HRESULT: 0x800706BA)' }
+                    @{ ok = $true }
+                }
+                $targs = if ($case[0] -eq 'read_mail') { @{ id = '00AB' } }
+                         elseif ($case[0] -eq 'move_mail') { @{ ids = @('00AB'); folder = 'x' } }
+                         else { @{ draft_id = '00AB'; confirm = $true } }
+                $r = Invoke-Tool @{ name = $case[0]; arguments = $targs }
+                $out[$case[1]] = [ordered]@{ error = [bool]$r.isError; text = $r.content[0].text; runs = $st.runs; resets = $st.resets }
+            }
+            $out""", {"dir": win_path(Path(tmp))})
+    t.check(res["read_once"]["error"] is False and res["read_once"]["runs"] == 2 and res["read_once"]["resets"] == 1,
+            "read tool is repeated once after a dead connection", json.dumps(res["read_once"]))
+    t.check(res["read_twice"]["error"] is True and res["read_twice"]["runs"] == 2,
+            "read tool is not repeated a second time", json.dumps(res["read_twice"]))
+    t.check(res["read_other"]["error"] is True and res["read_other"]["runs"] == 1 and res["read_other"]["resets"] == 0,
+            "ordinary errors are not repeated", json.dumps(res["read_other"]))
+    t.check(res["write_before"]["error"] is False and res["write_before"]["runs"] == 2,
+            "write tool that changed nothing yet is repeated once", json.dumps(res["write_before"]))
+    t.check(res["write_after"]["error"] is True and res["write_after"]["runs"] == 1
+            and "check in Outlook whether it happened" in res["write_after"]["text"],
+            "write tool that began its change is never repeated", json.dumps(res["write_after"]))
+
+    # Every write handler marks where its change begins, or a retry could send or move twice.
+    src = SERVER.read_text(encoding="ascii")
+    for fn in ("Invoke-CreateDraft", "Invoke-SendMail", "Invoke-ForEachId", "Invoke-CreateEvent",
+               "Invoke-SendMeetingInvite", "Invoke-SaveAttachments"):
+        body = src[src.index(f"function {fn}("):]
+        body = body[:body.index("\n}\n")]
+        t.check("Start-Write" in body, f"{fn} calls Start-Write before changing anything")
+
     # Get-ItemById: a text that is no Outlook id is refused with a hint, before Outlook is asked.
     res = run_library(shell, """
         @(foreach ($id in $data) { try { Get-ItemById $id; 'no error' } catch { $_.Exception.Message } })""",

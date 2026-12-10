@@ -155,26 +155,54 @@ function Get-Config {
 
 # ---------- COM access ----------
 
-function Test-OutlookRunning {
+$script:Outlook = $null
+$script:OutlookPid = $null
+function Get-OutlookPids {
     # Only an Outlook in this Windows session: on a terminal server another user's OUTLOOK.EXE
     # would pass a machine-wide check and New-Object would start a hidden Outlook for this user.
-    return [bool](Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $MySessionId })
+    @(Get-Process -Name OUTLOOK -ErrorAction SilentlyContinue | Where-Object { $_.SessionId -eq $MySessionId } | ForEach-Object { $_.Id })
 }
 
-$script:Outlook = $null
+function Reset-OutlookConnection([string]$why) {
+    if ($script:Outlook) { Write-Log "dropping the Outlook COM connection: $why" }
+    $script:Outlook = $null
+    $script:OutlookPid = $null
+}
+
+# A restarted Outlook leaves the cached COM object dead ("RPC server is unavailable" 0x800706BA,
+# RPC_E_DISCONNECTED 0x80010108, "remote procedure call failed" 0x800706BE). The first store access
+# after a (re)connect can also fail once with "The information store could not be opened".
+$TransientHResults = @(-2147023174, -2147417848, -2147023170)
+$TransientPattern = '800706BA|80010108|800706BE|information store could not be opened|Bilgi deposu a\u00e7\u0131lamad\u0131'
+function Test-TransientComError($err) {
+    $e = if ($err -is [System.Management.Automation.ErrorRecord]) { $err.Exception } else { $err }
+    while ($e) {
+        if ($TransientHResults -contains $e.HResult) { return $true }
+        if ($e.Message -match $TransientPattern) { return $true }
+        $e = $e.InnerException
+    }
+    return $false
+}
+
 function Get-Outlook {
-    if ($script:Outlook -and (Test-OutlookRunning)) {
-        try { $null = $script:Outlook.Session.CurrentUser; return $script:Outlook }
-        catch { Write-Log "COM connection lost, reconnecting: $($_.Exception.Message)"; $script:Outlook = $null }
+    if ($script:Outlook) {
+        # A property chain can come back empty instead of throwing on a dead object; a method call throws.
+        if ((Get-OutlookPids) -notcontains $script:OutlookPid) { Reset-OutlookConnection 'Outlook was restarted or closed' }
+        else {
+            try { $null = $script:Outlook.GetNamespace('MAPI'); return $script:Outlook }
+            catch { Reset-OutlookConnection "COM connection lost: $($_.Exception.Message)" }
+        }
     }
     # New-Object would start a hidden Outlook if none runs; the user decides when Outlook is open.
-    if (-not (Test-OutlookRunning)) {
+    $pids = @(Get-OutlookPids)
+    if (-not $pids.Count) {
         throw "Outlook is not running. Ask the user to open classic Outlook; this server does not start it."
     }
     if ($ExecutionContext.SessionState.LanguageMode -ne 'FullLanguage') {
         throw "PowerShell runs in $($ExecutionContext.SessionState.LanguageMode) mode (a company policy), which blocks COM. Ask the user's IT department."
     }
     $script:Outlook = New-Object -ComObject Outlook.Application
+    $script:OutlookPid = $pids[0]
     return $script:Outlook
 }
 function Get-Namespace { (Get-Outlook).GetNamespace('MAPI') }
@@ -220,12 +248,19 @@ function Get-ItemById([string]$id) {
     if (-not $id) { throw "id is required" }
     $parts = $id.Trim().Split('|', 2)
     foreach ($p in $parts) { if ($p -notmatch '^[0-9A-Fa-f]+$') { throw "id not found: it is not an Outlook id. $IdHelp" } }
-    $ns = Get-Namespace
-    # A wrong or cut id gives only "The information store could not be opened" or "Could not open the item".
-    try {
-        if ($parts.Count -eq 2) { return $ns.GetItemFromID($parts[0], $parts[1]) }
-        return $ns.GetItemFromID($parts[0])
-    } catch { throw "id not found (Outlook: $($_.Exception.Message.Trim())). $IdHelp" }
+    # A wrong or cut id gives only "The information store could not be opened" or "Could not open the item";
+    # so does a dead connection or a store that is not open yet. A lookup changes nothing: reconnect and ask once more.
+    for ($try = 1; ; $try++) {
+        try {
+            $ns = Get-Namespace
+            if ($parts.Count -eq 2) { return $ns.GetItemFromID($parts[0], $parts[1]) }
+            return $ns.GetItemFromID($parts[0])
+        } catch {
+            if ($try -eq 1 -and (Test-TransientComError $_)) { Reset-OutlookConnection "GetItemFromID: $($_.Exception.Message.Trim())"; continue }
+            if ($_.Exception.Message -match '800706BA|80010108|800706BE') { throw }
+            throw "id not found (Outlook: $($_.Exception.Message.Trim())). $IdHelp"
+        }
+    }
 }
 
 function Get-SenderSmtp($item) {
@@ -901,6 +936,7 @@ function Invoke-SaveAttachments($a) {
         # .Count, not truthiness: @(0) is falsy in PowerShell.
         if ($unknown.Count) { throw "No attachment with index $($unknown -join ', '). Valid: $($valid -join ', ') (from read_mail)." }
     }
+    Start-Write
     $null = New-Item -ItemType Directory -Force -Path $dir
 
     $saved = [System.Collections.Generic.List[object]]::new()
@@ -1222,6 +1258,7 @@ function Assert-SendArgs($a, [string]$idName) {
 
 function Invoke-CreateDraft($a) {
     $mail = New-ComposedMail $a
+    Start-Write
     $mail.Save()
     $result = Get-ComposeSummary $mail
     $result.Insert(0, 'id', (Get-ItemId $mail))
@@ -1254,6 +1291,7 @@ function Invoke-SendMail($a) {
     if (-not $inDrafts) { throw "draft_id must be a mail in a Drafts folder." }
     Assert-Resolved $mail
     $summary = Get-ComposeSummary $mail
+    Start-Write
     try { $mail.Send() }
     catch {
         $e = $_.Exception
@@ -1272,6 +1310,7 @@ function Invoke-SendMail($a) {
 
 function Invoke-ForEachId($ids, [scriptblock]$action) {
     $results = [System.Collections.Generic.List[object]]::new()
+    Start-Write
     foreach ($id in $ids) {
         try {
             $item = Get-ItemById $id
@@ -1392,6 +1431,7 @@ function Invoke-CreateEvent($a) {
         foreach ($p in $required) { ($appt.Recipients.Add($p)).Type = 1 }
         foreach ($p in $optional) { ($appt.Recipients.Add($p)).Type = 2 }
     }
+    Start-Write
     $appt.Save()
     $attendees = @(foreach ($r in $appt.Recipients) { if ($r.Type -in 1, 2) { $r.Name } })
     return [ordered]@{
@@ -1433,6 +1473,7 @@ function Invoke-SendMeetingInvite($a) {
     if (-not (Get-Prop (Get-Prop $appt 'Recipients') 'Count')) { throw "the meeting has no attendees." }
     Assert-Resolved $appt
     $attendees = @(foreach ($r in $appt.Recipients) { if ($r.Type -in 1, 2) { $r.Name } })
+    Start-Write
     $appt.Send()
     return [ordered]@{ status = 'invitations sent'; subject = $appt.Subject; start = Format-Date $appt.Start; attendees = $attendees }
 }
@@ -1703,6 +1744,11 @@ function Get-VisibleTools($cfg) {
 
 function Get-ToolSetKey($cfg) { "$([bool]$cfg.read_only)|$([bool]$cfg.allow_send)" }
 
+# Write handlers call Start-Write right before their first change to Outlook or to disk; after that
+# Invoke-Tool never repeats the call.
+$script:WriteStarted = $false
+function Start-Write { $script:WriteStarted = $true }
+
 function New-ToolError([string]$text) { @{ content = @(@{ type = 'text'; text = $text }); isError = $true } }
 
 function Invoke-Tool($params) {
@@ -1731,11 +1777,27 @@ function Invoke-Tool($params) {
         }
     }
     try {
-        $result = & $Handlers[$name] $toolArgs
+        for ($try = 1; ; $try++) {
+            $script:WriteStarted = $false
+            try { $result = & $Handlers[$name] $toolArgs; break }
+            catch {
+                # Retry once on a dead or not yet ready connection; a write tool only if it changed nothing yet,
+                # so a mail is never sent, moved or saved twice.
+                if ($try -eq 1 -and (Test-TransientComError $_)) {
+                    Reset-OutlookConnection "$name failed: $($_.Exception.Message)"
+                    if ($WriteTools -cnotcontains $name -or -not $script:WriteStarted) { continue }
+                }
+                throw
+            }
+        }
         return @{ content = @(@{ type = 'text'; text = (ConvertTo-JsonText $result 20) }); isError = $false }
     } catch {
         Write-Log "$name failed: $($_.Exception.Message)"
-        return New-ToolError "Error in ${name}: $($_.Exception.Message)"
+        $msg = $_.Exception.Message
+        if ($script:WriteStarted -and (Test-TransientComError $_)) {
+            $msg += ' The connection to Outlook broke while the change was being made: check in Outlook whether it happened before trying again.'
+        }
+        return New-ToolError "Error in ${name}: $msg"
     } finally {
         # Release COM wrappers so long sessions do not pile up open Outlook items.
         [GC]::Collect()
