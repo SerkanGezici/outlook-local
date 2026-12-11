@@ -28,7 +28,7 @@ $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 
-$ServerVersion = '1.3.6'
+$ServerVersion = '1.3.7'
 $IsPS7 = $PSVersionTable.PSVersion.Major -ge 7
 if (-not $IsPS7) { Add-Type -AssemblyName System.Web.Extensions }
 $JsonHasDateKind = $IsPS7 -and (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
@@ -315,7 +315,17 @@ function Resolve-Folder([string]$spec) {
         foreach ($store in $ns.Folders) {
             if ($store.Name -ieq $parts[0]) { $current = $store; break }
         }
-        if ($current) { $parts = @($parts | Select-Object -Skip 1) }
+        if ($current) {
+            $parts = @($parts | Select-Object -Skip 1)
+            # "<store>/inbox": a Gmail/IMAP store names its inbox in the Outlook language ("Gelen Kutusu"), so the
+            # well-known names resolve through that store's default folder rather than by name.
+            if ($parts.Count -and $DefaultFolders.ContainsKey($parts[0].ToLowerInvariant())) {
+                try {
+                    $current = $current.Store.GetDefaultFolder($DefaultFolders[$parts[0].ToLowerInvariant()])
+                    $parts = @($parts | Select-Object -Skip 1)
+                } catch { }
+            }
+        }
         else { $current = $ns.GetDefaultFolder(6).Parent }
     }
 
@@ -470,6 +480,8 @@ function Invoke-ListAccounts($a) {
             email = Get-Prop $acc 'SmtpAddress'
             type  = if ($types.ContainsKey([int]$t)) { $types[[int]$t] } else { [string]$t }
             store = Get-Prop (Get-Prop $acc 'DeliveryStore') 'DisplayName'
+            # The folder to pass to list_mail for this account's inbox.
+            inbox = try { Get-FolderPath ((Get-Prop $acc 'DeliveryStore').GetDefaultFolder(6)) } catch { $null }
         })
     }
     return , $out
@@ -488,7 +500,67 @@ function Test-IsOutbox($folder) {
 $OutboxMessage = 'The Outbox is not read: touching a mail there makes Outlook stop sending it. list_folders shows how many mails wait there.'
 function Assert-NotOutbox($folder) { if (Test-IsOutbox $folder) { throw $OutboxMessage } }
 
+function Get-AccountInboxes {
+    # The inbox of every account in the profile, each once (two accounts can deliver into one store).
+    $seen = @{}; $out = [System.Collections.Generic.List[object]]::new()
+    foreach ($acc in (Get-Namespace).Accounts) {
+        try { $f = (Get-Prop $acc 'DeliveryStore').GetDefaultFolder(6) } catch { continue }
+        $id = Get-Prop $f 'EntryID'
+        if ($f -and -not $seen.ContainsKey($id)) { $seen[$id] = $true; $out.Add($f) }
+    }
+    return , $out
+}
+
+# R-8: "read my unread mail" without a folder read only the default account, and the model did not call
+# list_accounts although told to. With no folder and several accounts, list_mail lists every account's inbox.
+function Invoke-ListMailAllInboxes($a, $inboxes) {
+    $limit = [Math]::Min([int](Get-Arg $a 'limit' 20), 200)
+    $offset = [int](Get-Arg $a 'offset' 0)
+    if ($offset -lt 0) { throw "offset must be 0 or more" }
+    $sinceDays = Get-Arg $a 'since_days'
+    $cutoff = if ($sinceDays) { (Get-Date).AddDays(-[double]$sinceDays) } else { $null }
+    $unreadOnly = [bool](Get-Arg $a 'unread_only' $false)
+    $take = $offset + $limit
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $more = $false
+    $per = [System.Collections.Generic.List[object]]::new()
+    foreach ($folder in $inboxes) {
+        $items = $folder.Items
+        if ($unreadOnly) { $items = $items.Restrict('[UnRead] = True') }
+        $items.Sort('[ReceivedTime]', $true)
+        $total = $items.Count; $i = 1; $n = 0
+        while ($i -le $total -and $n -lt $take) {
+            $item = $items.Item($i)
+            $rt = Get-Prop $item 'ReceivedTime'
+            if ($cutoff -and $rt -and [datetime]$rt -lt $cutoff) { break }
+            $m = Get-MailSummary $item
+            $m['folder'] = Get-FolderPath $folder
+            $rows.Add([pscustomobject]@{ t = if ($rt) { [datetime]$rt } else { [datetime]::MinValue }; m = $m })
+            $i++; $n++
+        }
+        if ($i -le $total -and $n -ge $take) { $more = $true }
+        $per.Add([ordered]@{ folder = Get-FolderPath $folder; unread = [int](Get-Prop $folder 'UnReadItemCount') })
+    }
+    $sorted = @($rows | Sort-Object -Property t -Descending)
+    $page = @($sorted | Select-Object -Skip $offset -First $limit | ForEach-Object { $_.m })
+    $out = [System.Collections.Generic.List[object]]::new(); foreach ($m in $page) { $out.Add($m) }
+    if ($sorted.Count -gt $offset + $out.Count) { $more = $true }
+    $result = [ordered]@{
+        folder = 'all inboxes'; inboxes = $per; offset = $offset; count = $out.Count; mails = $out
+        next_offset = if ($more) { $offset + $out.Count } else { $null }
+        note = 'No folder given: the inboxes of all accounts, newest first; each mail names its folder (account). ' +
+            'Name the account when you summarise.'
+    }
+    $hint = Get-ThreadHint $out
+    if ($hint) { $result['thread_hint'] = $hint }
+    return $result
+}
+
 function Invoke-ListMail($a) {
+    if (-not (Get-Arg $a 'folder')) {
+        $inboxes = Get-AccountInboxes
+        if ($inboxes.Count -gt 1) { return Invoke-ListMailAllInboxes $a $inboxes }
+    }
     $folder = Resolve-Folder (Get-Arg $a 'folder')
     Assert-MailFolder $folder
     Assert-NotOutbox $folder
@@ -1519,19 +1591,21 @@ $Tools = @(
     }
     @{
         name = 'list_accounts'
-        description = 'List the accounts in this Outlook profile (name, address, type). Use the address as from_account in create_draft.'
+        description = 'List the accounts in this Outlook profile (name, address, type, inbox). Use the address as from_account in create_draft ' +
+            'and inbox as list_mail folder to read that account (the default inbox is only the default account).'
         annotations = New-ReadAnnotations 'List accounts'
         inputSchema = @{ type = 'object'; properties = @{} }
     }
     @{
         name = 'list_mail'
         description = 'List the newest mails in a folder (newest first). Returns ids for read_mail. Page with offset/next_offset. ' +
+            'With no folder and several accounts (e.g. a Gmail added to Outlook), lists the inboxes of all accounts. ' +
             'Mails sharing conversation_id (or conversation_topic when the id is empty) are one thread. ' +
             'unread_only with no result adds hint: the folders that do have unread mail.'
         annotations = New-ReadAnnotations 'List mails'
         inputSchema = @{ type = 'object'; properties = [ordered]@{
-            folder      = @{ type = 'string'; default = 'inbox'; description = 'inbox, sent, drafts, deleted, junk, outbox, or a path like "inbox/Projects" or ' +
-                '"<store>/Folder".' }
+            folder      = @{ type = 'string'; description = 'Omit for the inboxes of all accounts. inbox (default account), sent, drafts, deleted, ' +
+                'junk, outbox, "<account>/inbox", or a path like "inbox/Projects" or "<store>/Folder".' }
             limit       = @{ type = 'integer'; default = 20; maximum = 200 }
             offset      = @{ type = 'integer'; default = 0; description = 'Skip this many (newest first); use next_offset from the previous page.' }
             unread_only = @{ type = 'boolean'; default = $false }

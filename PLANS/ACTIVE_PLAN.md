@@ -35,6 +35,7 @@ Status: 🔴 P0 blocking · 🟠 P1 · 🟡 P2 · 🟢 P3 · ✅ done · 💬 op
 
 | ID | Item | Evidence |
 |---|---|---|
+| R-8 | list_mail with no folder and several accounts lists every account's inbox (merged newest first, each mail names its folder, per-inbox unread); "<account>/inbox" resolves through that store's default folder (IMAP inbox is "Gelen Kutusu"); list_accounts gives each inbox path. A Gmail added to the same Outlook was never read | v1.3.7 |
 | R-7 | Reconnect after an Outlook restart: the cached COM object is dropped when Outlook's PID changes or a method call fails; 0x800706BA / 0x80010108 / 0x800706BE and "information store could not be opened" reconnect and repeat the call once (GetItemFromID always; a write tool only before `Start-Write`). Protocol tests cover classification, the one retry and the write guard | v1.3.6 |
 | R-6 | read_mail with a wrong or cut id says so with a copy hint; list_mail unread_only with no result gives a `hint` naming folders with unread mail | v1.3.6 |
 | R-5 | WSL launcher restored (owner: the plugin must work for everyone who installs it, also from WSL projects under `/mnt/c`, e.g. the claude-gemini-bridge desktop app). `tools/gen-launch.py` writes `.mcp.json`/`hooks.json` again; v1.2.0's other changes kept | v1.3.0 |
