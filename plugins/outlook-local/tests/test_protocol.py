@@ -321,6 +321,48 @@ def unit_checks(t, shell):
             and res["not_found"]["result"].startswith("ERR id not found"),
             "Get-ItemById tries at most twice; a dead connection is not called a wrong id", json.dumps(res)[:600])
 
+    # Get-ItemById, id of an open mailbox: a store error is the store's, not a cut id. It asks through that store,
+    # waits and asks again, and when it still fails says the id is valid instead of "id not found".
+    res = run_library(shell, """
+        $st = @{ ns = 0; store = 0; resets = 0; waits = @(); nsFail = 99; storeFail = 99 }
+        function Reset-OutlookConnection($why) { $st.resets++ }
+        function Wait-Store([int]$ms) { $st.waits += $ms }
+        $store = [pscustomobject]@{ StoreID = '00CD' }
+        $store | Add-Member ScriptMethod GetItemFromID {
+            $st.store++
+            if ($st.store -le $st.storeFail) { throw 'The information store could not be opened.' }
+            'store:' + $args[0]
+        }
+        function Get-Namespace {
+            $ns = [pscustomobject]@{ Stores = @($store) }
+            $ns | Add-Member ScriptMethod GetItemFromID {
+                $st.ns++
+                if ($st.ns -le $st.nsFail) { throw 'The information store could not be opened.' }
+                'item:' + $args[0]
+            }
+            $ns
+        }
+        $out = [ordered]@{}
+        foreach ($case in @(@('via_store', 99, 0), @('later', 2, 99), @('busy', 99, 99), @('other_store', 99, 99))) {
+            $st.ns = 0; $st.store = 0; $st.resets = 0; $st.waits = @(); $st.nsFail = $case[1]; $st.storeFail = $case[2]
+            $id = if ($case[0] -eq 'other_store') { '00AB|00EF' } else { '00AB|00CD' }
+            $r = try { Get-ItemById $id } catch { 'ERR ' + $_.Exception.Message }
+            $out[$case[0]] = [ordered]@{ result = $r; ns = $st.ns; store = $st.store; resets = $st.resets; waits = @($st.waits) }
+        }
+        $out""")
+    t.check(res["via_store"]["result"] == "store:00AB" and res["via_store"]["ns"] == 2 and res["via_store"]["resets"] == 1,
+            "Get-ItemById opens the mail through its open mailbox when the namespace lookup keeps failing", json.dumps(res)[:600])
+    t.check(res["later"]["result"] == "item:00AB" and res["later"]["ns"] == 3 and res["later"]["waits"] == [1500],
+            "Get-ItemById asks again after a wait while the store is busy", json.dumps(res)[:600])
+    t.check(res["busy"]["result"].startswith("ERR Outlook could not open this mail right now")
+            and "do not search for the mail or its content elsewhere" in res["busy"]["result"]
+            and "id not found" not in res["busy"]["result"]
+            and res["busy"]["ns"] == 4 and res["busy"]["waits"] == [1500, 3000],
+            "a busy store of an open mailbox is not called a wrong id; two waits (1.5 s, 3 s) at most", json.dumps(res)[:700])
+    t.check(res["other_store"]["result"].startswith("ERR id not found") and res["other_store"]["ns"] == 2
+            and res["other_store"]["waits"] == [],
+            "an id whose store is not open still reads as a wrong or cut id, without waiting", json.dumps(res)[:600])
+
     # Invoke-Tool: a read tool is repeated once after a dead connection; a write tool only if it changed nothing.
     with tempfile.TemporaryDirectory() as tmp:
         res = run_library(shell, """

@@ -28,7 +28,7 @@ $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 
-$ServerVersion = '1.3.7'
+$ServerVersion = '1.3.8'
 $IsPS7 = $PSVersionTable.PSVersion.Major -ge 7
 if (-not $IsPS7) { Add-Type -AssemblyName System.Web.Extensions }
 $JsonHasDateKind = $IsPS7 -and (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
@@ -244,23 +244,51 @@ function Get-ItemId($item) {
 
 $IdHelp = "Copy the id exactly as list_mail, search_mail or get_thread returned it (both hex parts around '|'); " +
     'a moved mail gets a new id.'
+# The open store an id's second part names, or $null (a cut or foreign store id, or the store is closed).
+function Find-OpenStore($ns, [string]$storeId) {
+    if (-not $storeId) { return $null }
+    $stores = Get-Prop $ns 'Stores'
+    if (-not $stores) { return $null }
+    foreach ($s in $stores) { if ([string](Get-Prop $s 'StoreID') -ieq $storeId) { return $s } }
+    return $null
+}
+function Wait-Store([int]$ms) { Start-Sleep -Milliseconds $ms }
+
 function Get-ItemById([string]$id) {
     if (-not $id) { throw "id is required" }
     $parts = $id.Trim().Split('|', 2)
     foreach ($p in $parts) { if ($p -notmatch '^[0-9A-Fa-f]+$') { throw "id not found: it is not an Outlook id. $IdHelp" } }
     # A wrong or cut id gives only "The information store could not be opened" or "Could not open the item";
-    # so does a dead connection or a store that is not open yet. A lookup changes nothing: reconnect and ask once more.
-    for ($try = 1; ; $try++) {
+    # so does a dead connection, a store that is not open yet, or a store busy syncing. A lookup changes nothing:
+    # reconnect and ask once more. When the id's store is one of the open mailboxes the id is not cut, so the
+    # error is the store's: ask through that store, then twice more after a short wait (1.5 s, 3 s).
+    $last = $null; $storeOpen = $false
+    for ($try = 1; $try -le 4; $try++) {
         try {
             $ns = Get-Namespace
             if ($parts.Count -eq 2) { return $ns.GetItemFromID($parts[0], $parts[1]) }
             return $ns.GetItemFromID($parts[0])
         } catch {
-            if ($try -eq 1 -and (Test-TransientComError $_)) { Reset-OutlookConnection "GetItemFromID: $($_.Exception.Message.Trim())"; continue }
-            if ($_.Exception.Message -match '800706BA|80010108|800706BE') { throw }
-            throw "id not found (Outlook: $($_.Exception.Message.Trim())). $IdHelp"
+            $last = $_
+            if (-not (Test-TransientComError $_)) { break }
+            if ($try -eq 1) { Reset-OutlookConnection "GetItemFromID: $($_.Exception.Message.Trim())"; continue }
+            if ($_.Exception.Message -match '800706BA|80010108|800706BE') { break }
+            $openStore = $null
+            if ($parts.Count -eq 2) { try { $openStore = Find-OpenStore (Get-Namespace) $parts[1] } catch { $openStore = $null } }
+            if (-not $openStore) { break }
+            $storeOpen = $true
+            try { return $openStore.GetItemFromID($parts[0]) } catch { $last = $_ }
+            if ($try -lt 4) { Wait-Store (1500 * ($try - 1)) }
         }
     }
+    $msg = $last.Exception.Message.Trim()
+    if ($msg -match '800706BA|80010108|800706BE') { throw $last }
+    if ($storeOpen) {
+        throw ("Outlook could not open this mail right now (Outlook: $msg). The id is valid: it belongs to an open " +
+            "mailbox, so do not search for the mail or its content elsewhere. Wait a few seconds and call the same " +
+            "tool again with the same id; if it still fails, tell the user Outlook cannot open this mail at the moment.")
+    }
+    throw "id not found (Outlook: $msg). $IdHelp"
 }
 
 function Get-SenderSmtp($item) {
