@@ -9,7 +9,7 @@
   Keep this file ASCII (Windows PowerShell reads it in the ANSI code page).
 #>
 $ErrorActionPreference = 'Stop'
-$LookupSeconds = 8
+$LookupSeconds = 14 # up to ~6 s of it waits for a mailbox that is busy saving the draft (Get-OlItem)
 
 $lookup = {
     param([string]$tool, $toolInput)
@@ -21,10 +21,25 @@ $lookup = {
         return 'Outlook is not running'
     }
     $ns = (New-Object -ComObject Outlook.Application).GetNamespace('MAPI')
+    # A draft saved a moment ago: its mailbox can answer "The information store could not be opened" for a few
+    # seconds (R-9, as the server does). When the id's store is one of the open mailboxes, ask through that store,
+    # then again after a short wait; an id whose store is not open fails at once.
     function Get-OlItem([string]$id) {
         $p = $id.Split('|', 2)
-        if ($p.Count -eq 2) { return $ns.GetItemFromID($p[0], $p[1]) }
-        return $ns.GetItemFromID($p[0])
+        $last = $null
+        for ($try = 1; $try -le 4; $try++) {
+            try {
+                if ($p.Count -eq 2) { return $ns.GetItemFromID($p[0], $p[1]) }
+                return $ns.GetItemFromID($p[0])
+            } catch { $last = $_ }
+            if ($p.Count -ne 2) { break }
+            $store = $null
+            foreach ($s in $ns.Stores) { if ([string]$s.StoreID -ieq $p[1]) { $store = $s; break } }
+            if (-not $store) { break }
+            try { return $store.GetItemFromID($p[0]) } catch { $last = $_ }
+            if ($try -lt 4) { Start-Sleep -Milliseconds (1000 * $try) }
+        }
+        throw $last
     }
     function Limit([string]$s, [int]$n) { if ($s.Length -gt $n) { $s.Substring(0, $n) + '...' } else { $s } }
     # One line of text: line breaks in a subject or name must not look like further fields of this summary.
