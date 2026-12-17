@@ -9,7 +9,7 @@
   Keep this file ASCII (Windows PowerShell reads it in the ANSI code page).
 #>
 $ErrorActionPreference = 'Stop'
-$LookupSeconds = 14 # up to ~6 s of it waits for a mailbox that is busy saving the draft (Get-OlItem)
+$LookupSeconds = 14 # up to ~11 s of it waits for a mailbox that is busy saving the draft (Get-OlItem); hook timeout 30 s
 
 $lookup = {
     param([string]$tool, $toolInput)
@@ -21,13 +21,13 @@ $lookup = {
         return 'Outlook is not running'
     }
     $ns = (New-Object -ComObject Outlook.Application).GetNamespace('MAPI')
-    # A draft saved a moment ago: its mailbox can answer "The information store could not be opened" for a few
-    # seconds (R-9, as the server does). When the id's store is one of the open mailboxes, ask through that store,
-    # then again after a short wait; an id whose store is not open fails at once.
+    # A draft saved a moment ago: its mailbox can answer "The information store could not be opened" for several
+    # seconds (seen 7 s and more right after create_draft, R-10). Ask through the id's store when it is one of the
+    # open mailboxes, and ask again every 1.5 s until the lookup limit.
     function Get-OlItem([string]$id) {
         $p = $id.Split('|', 2)
         $last = $null
-        for ($try = 1; $try -le 4; $try++) {
+        for ($try = 1; $try -le 8; $try++) {
             try {
                 if ($p.Count -eq 2) { return $ns.GetItemFromID($p[0], $p[1]) }
                 return $ns.GetItemFromID($p[0])
@@ -35,9 +35,8 @@ $lookup = {
             if ($p.Count -ne 2) { break }
             $store = $null
             foreach ($s in $ns.Stores) { if ([string]$s.StoreID -ieq $p[1]) { $store = $s; break } }
-            if (-not $store) { break }
-            try { return $store.GetItemFromID($p[0]) } catch { $last = $_ }
-            if ($try -lt 4) { Start-Sleep -Milliseconds (1000 * $try) }
+            if ($store) { try { return $store.GetItemFromID($p[0]) } catch { $last = $_ } }
+            if ($try -lt 8) { Start-Sleep -Milliseconds 1500 }
         }
         throw $last
     }
