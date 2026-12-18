@@ -16,12 +16,13 @@ A Claude Code plugin (and a Claude Desktop extension) that lets Claude read, sea
 |---|---|
 | `list_folders`, `list_accounts` | Folders of all accounts with unread/total counts; the accounts in your profile |
 | `list_mail` | Newest mails in a folder (unread only, last N days), paged with `offset`; `conversation_id` / `conversation_topic` group a thread without opening it; when `unread_only` finds nothing, `hint` names the folders that have unread mail |
-| `search_mail` | Outlook search syntax (`from:`, `to:`, `cc:`, `subject:`, `body:`, `hasattachments:yes`, `read:no`); plain words as substring in subject / sender / recipients, body through the Windows Search index; one folder or a whole mailbox |
+| `search_mail` | Outlook search syntax (`from:`, `to:`, `cc:`, `subject:`, `body:`, `hasattachments:yes`, `read:no`); plain words as substring in subject / sender / recipients, body through the Windows Search index (without the index: the newest mails are read within 15 s and the result says how far); all mail folders of all accounts by default, Sent Items included; `date_from`/`date_to` |
 | `read_mail` | Headers, recipients, plain-text body, attachments; `strip_quoted` drops the quoted history. Does not mark as read |
 | `get_thread` | A whole conversation, oldest first, from any mail in it |
 | `search_contacts` | Find an address by name or company (Contacts folder + Outlook address book / Exchange GAL) |
 | `save_attachments` | Save attachments to `Downloads\outlook-mcp\<folder>`, never overwriting |
-| `list_calendars`, `list_calendar` | Calendar folders; events in a day window, also a colleague's shared Exchange calendar |
+| `list_calendars`, `list_calendar` | Calendar folders; events of all calendars in a day window or date range, with attendees and their answers; also a colleague's shared Exchange calendar |
+| `read_event` | One event in full: attendees and answers, recurrence, description, attachments |
 | `free_busy` | Common free time from your calendar and attendees' free/busy (Exchange) |
 
 **Write** (hidden in read-only mode)

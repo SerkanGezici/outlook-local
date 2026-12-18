@@ -28,7 +28,7 @@ $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 
-$ServerVersion = '1.4.1'
+$ServerVersion = '1.5.0'
 $IsPS7 = $PSVersionTable.PSVersion.Major -ge 7
 if (-not $IsPS7) { Add-Type -AssemblyName System.Web.Extensions }
 $JsonHasDateKind = $IsPS7 -and (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
@@ -86,6 +86,32 @@ function ConvertFrom-JsonText([string]$text) {
     $ser.MaxJsonLength = [int]::MaxValue
     $ser.RecursionLimit = 100
     return , (ConvertTo-PlainValue ($ser.DeserializeObject($text)))
+}
+
+# A tool result for the model: compact, and non-ASCII kept as text (Send-Message escapes the whole message to
+# ASCII). Indented JSON with every Turkish letter as \uXXXX was three times as long and hard to read (QAP-90).
+function ConvertTo-ToolText($obj) { ConvertTo-Json -InputObject $obj -Depth 20 -Compress }
+
+# QAP-90: a result over this size is cut, so one call can never flood the model's context. The list named $key
+# loses entries from its end (from its start with -FromStart) and the result says how many and how to get them.
+$MaxResultChars = 30000
+function Limit-ResultSize($result, [string]$key, [string]$advice, [switch]$FromStart) {
+    $items = @($result[$key])
+    if ($items.Count -le 1) { return }
+    $total = (ConvertTo-ToolText $result).Length
+    if ($total -le $MaxResultChars) { return }
+    $sizes = @($items | ForEach-Object { (ConvertTo-ToolText $_).Length + 1 })
+    $lo = 0; $hi = $items.Count - 1
+    while ($total -gt $MaxResultChars -and $hi -gt $lo) {
+        if ($FromStart) { $total -= $sizes[$lo]; $lo++ } else { $total -= $sizes[$hi]; $hi-- }
+    }
+    $kept = [System.Collections.Generic.List[object]]::new()
+    for ($i = $lo; $i -le $hi; $i++) { $kept.Add($items[$i]) }
+    $cut = $items.Count - $kept.Count
+    $result[$key] = $kept
+    if ($result.Contains('count')) { $result['count'] = $kept.Count }
+    if ($result.Contains('next_offset') -and -not $FromStart) { $result['next_offset'] = [int]$result['offset'] + $kept.Count }
+    $result['cut_for_size'] = "$cut more $key were left out to keep this answer short. $advice"
 }
 
 function ConvertTo-JsonText($obj, [int]$depth = 30, [switch]$Compress) {
@@ -320,14 +346,18 @@ function Get-ItemById([string]$id) {
     throw "id not found (Outlook: $msg): no open mailbox has this item; it was moved or deleted. $IdHelp"
 }
 
+# Resolving an Exchange sender to SMTP asks the address book (~0.7 s); the answer per address is kept.
+$SmtpCache = @{}
 function Get-SenderSmtp($item) {
+    $addr = Get-Prop $item 'SenderEmailAddress'
     try {
         if ((Get-Prop $item 'SenderEmailType') -eq 'EX') {
+            if ($addr -and $SmtpCache.ContainsKey($addr)) { return $SmtpCache[$addr] }
             $ex = $item.Sender.GetExchangeUser()
-            if ($ex) { return $ex.PrimarySmtpAddress }
+            if ($ex) { if ($addr) { $SmtpCache[$addr] = $ex.PrimarySmtpAddress }; return $ex.PrimarySmtpAddress }
         }
     } catch { }
-    return Get-Prop $item 'SenderEmailAddress'
+    return $addr
 }
 
 function Get-RecipientSmtp($r) {
@@ -397,13 +427,34 @@ function Resolve-Folder([string]$spec) {
     return $current
 }
 
+function Format-Short($text, [int]$max) {
+    $t = [string]$text
+    if ($t.Length -le $max) { return $text }
+    return $t.Substring(0, $max) + '...'
+}
+
+# A meeting request has no To text: its recipients are named instead, so the model can see where it went.
+function Get-SummaryTo($item) {
+    $to = [string](Get-Prop $item 'To')
+    if ($to) { return $to }
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $rc = Get-Prop $item 'Recipients'
+    if ($rc) {
+        foreach ($r in $rc) {
+            $name = [string](Get-Prop $r 'Name'); $addr = [string](Get-Prop $r 'Address')
+            $parts.Add($(if ($addr -and $name.IndexOf($addr, [StringComparison]::OrdinalIgnoreCase) -lt 0) { "$name <$addr>" } else { $name }))
+        }
+    }
+    return ($parts -join '; ')
+}
+
 function Get-MailSummary($item) {
     [ordered]@{
         id          = Get-ItemId $item
         subject     = Get-Prop $item 'Subject'
         from_name   = Get-Prop $item 'SenderName'
         from_email  = Get-SenderSmtp $item
-        to          = Get-Prop $item 'To'
+        to          = Format-Short (Get-SummaryTo $item) 200
         received    = Format-Date (Get-Prop $item 'ReceivedTime')
         unread      = [bool](Get-Prop $item 'UnRead')
         flagged     = ((Get-Prop $item 'FlagStatus') -eq 2)
@@ -608,7 +659,8 @@ function Invoke-ListMailAllInboxes($a, $inboxes) {
         note = 'No folder given: the inboxes of all accounts, newest first; each mail names its folder (account). ' +
             'Name the account when you summarise.'
     }
-    $hint = Get-ThreadHint $out
+    Limit-ResultSize $result 'mails' 'Get them with offset=next_offset.'
+    $hint = Get-ThreadHint $result['mails']
     if ($hint) { $result['thread_hint'] = $hint }
     return $result
 }
@@ -649,7 +701,8 @@ function Invoke-ListMail($a) {
         folder = Get-FolderPath $folder; offset = $offset; count = $out.Count; mails = $out
         next_offset = if ($hasMore) { $offset + $out.Count } else { $null }
     }
-    $hint = Get-ThreadHint $out
+    Limit-ResultSize $result 'mails' 'Get them with offset=next_offset.'
+    $hint = Get-ThreadHint $result['mails']
     if ($hint) { $result['thread_hint'] = $hint }
     if ((Get-Arg $a 'unread_only' $false) -and $offset -eq 0 -and -not $out.Count) {
         $result['hint'] = Format-UnreadHint ([int](Get-Prop $folder 'UnReadItemCount')) ([bool]$sinceDays) (Get-UnreadFolders $folder)
@@ -777,8 +830,52 @@ function Get-OpCondition([string]$key, [string]$val) {
 # Body search without the Windows Search index: Outlook's own body restriction ("textdescription" LIKE) scans every
 # item of the folder inside Outlook and blocks it for minutes (216 s on a 64k inbox, even with a date condition).
 # Instead the newest matching mails are read one by one (~0.1 s a mail) until this budget is spent.
-$BodyScanBudgetMs = 20000
+$BodyScanBudgetMs = 15000
+$ScanWindowDays = @(7, 30, 90, 365, 1095, 0)   # 0: no lower bound
 function Get-ScanClock { [Diagnostics.Stopwatch]::StartNew() }
+
+function Get-RecipientText($item) {
+    $parts = [System.Collections.Generic.List[string]]::new()
+    $rc = Get-Prop $item 'Recipients'
+    if ($rc) { foreach ($r in $rc) { $parts.Add([string](Get-Prop $r 'Name')); $parts.Add([string](Get-Prop $r 'Address')) } }
+    return ($parts -join ' ')
+}
+
+# Folders searched when search_mail names none: every mail folder of every mailbox, so mail the user sent (Sent
+# Items) and filed mail are found too. Left out: Deleted Items, Junk, the Outbox, sync-issue and RSS folders (name
+# one as folder to search it). Each store's Inbox and Sent Items come first; empty folders are left out.
+$SearchSkipDefaults = @(3, 4, 19, 20, 21, 22, 23, 25)
+function Get-AllMailFolders([string]$onlyStoreId = '') {
+    $list = [System.Collections.Generic.List[object]]::new()
+    foreach ($store in (Get-Namespace).Stores) {
+        if ((Get-Prop $store 'ExchangeStoreType') -eq 2) { continue }  # olExchangePublicFolder
+        if ($onlyStoreId -and [string](Get-Prop $store 'StoreID') -ne $onlyStoreId) { continue }
+        $skip = @{}
+        foreach ($n in $SearchSkipDefaults) { try { $skip[[string]$store.GetDefaultFolder($n).EntryID] = $true } catch { } }
+        $listed = @{}
+        foreach ($n in 6, 5) {
+            try {
+                $f = $store.GetDefaultFolder($n); $id = [string]$f.EntryID
+                if (-not $listed.ContainsKey($id)) { $listed[$id] = $true; $list.Add($f) }
+            } catch { }
+        }
+        $root = $null
+        try { $root = $store.GetRootFolder() } catch { continue }
+        $stack = [System.Collections.Generic.Stack[object]]::new()
+        foreach ($c in $root.Folders) { $stack.Push($c) }
+        $visited = 0
+        while ($stack.Count -and $visited -lt 500) {
+            $f = $stack.Pop(); $visited++
+            $id = [string](Get-Prop $f 'EntryID')
+            if ($skip.ContainsKey($id)) { continue }
+            if (-not $listed.ContainsKey($id) -and (Get-Prop $f 'DefaultItemType') -eq $OlMailItem -and
+                [int](Get-Prop (Get-Prop $f 'Items') 'Count') -gt 0) { $listed[$id] = $true; $list.Add($f) }
+            $children = Get-Prop $f 'Folders'
+            if ($children) { foreach ($c in $children) { $stack.Push($c) } }
+        }
+    }
+    return , $list
+}
 
 function Test-IndexedStore($folder) {
     try { return [bool](Get-Prop (Get-Prop $folder 'Store') 'IsInstantSearchEnabled') } catch { return $false }
@@ -794,7 +891,7 @@ function Get-Restricted($folder, [string]$filter) {
 function Invoke-SearchMail($a) {
     $query = [string](Get-Arg $a 'query' '')
     if (-not $query.Trim() -and -not (Get-Arg $a 'date_from') -and -not (Get-Arg $a 'date_to')) { throw "query is required" }
-    $limit = [Math]::Min([int](Get-Arg $a 'limit' 20), 200)
+    $limit = [Math]::Min([int](Get-Arg $a 'limit' 20), 50)
     $fieldSet = [string](Get-Arg $a 'fields' 'all')
     $forceScan = [bool](Get-Arg $a 'body_substring' $false)
     $parsed = Split-SearchQuery $query
@@ -819,8 +916,15 @@ function Invoke-SearchMail($a) {
     $searchBody = $fieldSet -in @('all', 'body')
     $bodyOps = @($parsed.ops | Where-Object { $_[0] -eq 'body' } | ForEach-Object { $_[1] })
     $plain = [System.Collections.Generic.List[string]]::new()  # conditions every mode shares (no index needed)
-    foreach ($op in $parsed.ops) { if ($op[0] -ne 'body') { $plain.Add((Get-OpCondition $op[0] $op[1])) } }
-    $hasOps = $plain.Count -gt 0
+    # to:/cc: with an address: a meeting request has no display-to text and a mail usually shows names only, so
+    # the address is looked for in the recipients of each mail (read one by one, like the body without the index).
+    $addrOps = @($parsed.ops | Where-Object { $_[0] -in @('to', 'cc') -and $_[1] -match '@' } | ForEach-Object { $_[1] })
+    foreach ($op in $parsed.ops) {
+        if ($op[0] -eq 'body' -or ($op[0] -in @('to', 'cc') -and $op[1] -match '@')) { continue }
+        $plain.Add((Get-OpCondition $op[0] $op[1]))
+    }
+    $hasOps = $plain.Count -gt 0 -or $addrOps.Count -gt 0
+    $freeAddr = $free -match '@'   # an address as plain text may be a recipient too
     # Received date: since_days, or a local date range (date_to as a bare date includes that whole day). Date and
     # read conditions need no index: Outlook answers them in about 0.1 s on a 64k folder.
     $sinceDays = Get-Arg $a 'since_days'
@@ -841,30 +945,66 @@ function Invoke-SearchMail($a) {
     $headerCond = if ($q -and $header.Count) { '(' + (($header | ForEach-Object { "`"$_`" LIKE '%$q%'" }) -join ' OR ') + ')' } else { $null }
     $join = { param($list) if ($list.Count) { '@SQL=(' + ($list -join ' AND ') + ')' } else { $null } }
 
-    $root = Resolve-Folder (Get-Arg $a 'folder')
+    $folderArg = [string](Get-Arg $a 'folder' '')
     $recurse = [bool](Get-Arg $a 'include_subfolders' $false)
-    if (-not $recurse) { Assert-MailFolder $root }
-    $folders = Get-SearchFolders $root $recurse
+    if ($folderArg) {
+        $root = Resolve-Folder $folderArg
+        $store = Get-Prop $root 'Store'
+        $isStoreRoot = $false
+        try { $isStoreRoot = [string](Get-Prop $root 'EntryID') -eq [string]$store.GetRootFolder().EntryID } catch { }
+        if ($isStoreRoot) {
+            # An account name as folder ("user@example.com"): its mail folders, as without a folder.
+            $folders = Get-AllMailFolders ([string](Get-Prop $store 'StoreID'))
+        } else {
+            if (-not $recurse) { Assert-MailFolder $root }
+            $folders = Get-SearchFolders $root $recurse
+        }
+    } else { $folders = Get-AllMailFolders }
 
     $hits = [System.Collections.Generic.List[object]]::new()
     $seen = @{}
     $skipped = [System.Collections.Generic.List[object]]::new()
-    $scan = [ordered]@{ folders = 0; scanned = 0; complete = $true }
-    $clock = Get-ScanClock
+    $scanFolders = [System.Collections.Generic.List[object]]::new()
+    # Candidates keep only the item and its date; the summary (address book lookups) is made for the final list only.
     $add = {
         param($item, $f)
         $eid = [string](Get-Prop $item 'EntryID')
         if ($seen.ContainsKey($eid)) { return }
         $seen[$eid] = $true
-        $s = Get-MailSummary $item
-        $s['folder'] = Get-FolderPath $f
-        $hits.Add($s)
+        $rt = Get-Prop $item 'ReceivedTime'
+        $hits.Add([pscustomobject]@{ t = if ($rt) { [datetime]$rt } else { [datetime]::MinValue }; item = $item; f = $f })
     }
+    $take = {
+        param($items, $f)
+        $n = 0; $item = $items.GetFirst()
+        while ($item -and $n -lt $limit) { & $add $item $f; $n++; $item = $items.GetNext() }
+    }
+    $skip = { param($f, $err) $skipped.Add([ordered]@{ folder = Get-FolderPath $f; error = $err }) }
+    $bodyNeeded = [bool](($searchBody -and $q) -or $bodyOps.Count)
+    $recipNeeded = [bool]($addrOps.Count -or $freeAddr)
+    $indexOff = $false
     foreach ($f in $folders) {
-        $indexed = (-not $forceScan) -and (Test-IndexedStore $f)
-        $bodyNeeded = ($searchBody -and $q) -or $bodyOps.Count
         try {
-            if ($indexed -or -not $bodyNeeded) {
+            if ($addrOps.Count) {
+                # Display names that carry the address are found fast; every mail's recipients are read below.
+                $conds = [System.Collections.Generic.List[string]]::new($plain)
+                foreach ($v in $addrOps) {
+                    $e = $v.Replace("'", "''")
+                    $conds.Add("(`"urn:schemas:httpmail:displayto`" LIKE '%$e%' OR `"urn:schemas:httpmail:displaycc`" LIKE '%$e%')")
+                }
+                if ($headerCond -and -not $bodyOps.Count -and -not $searchBody) { $conds.Add($headerCond) }
+                if (-not $bodyOps.Count -and -not ($searchBody -and $q)) { & $take (Get-Restricted $f (& $join $conds)) $f }
+                if ($bodyNeeded -and -not (Test-IndexedStore $f)) { $indexOff = $true }
+                $scanFolders.Add($f)
+                continue
+            }
+            if (-not $bodyNeeded) {
+                $conds = [System.Collections.Generic.List[string]]::new($plain)
+                if ($headerCond) { $conds.Add($headerCond) }
+                & $take (Get-Restricted $f (& $join $conds)) $f
+                continue
+            }
+            if ((-not $forceScan) -and (Test-IndexedStore $f)) {
                 $conds = [System.Collections.Generic.List[string]]::new($plain)
                 foreach ($v in $bodyOps) { $conds.Add((Get-OpCondition 'body' $v)) }
                 if ($q) {
@@ -876,69 +1016,129 @@ function Invoke-SearchMail($a) {
                     }
                     if ($or.Count) { $conds.Add('(' + ($or -join ' OR ') + ')') }
                 }
-                try {
-                    $items = Get-Restricted $f (& $join $conds)
-                    $n = 0; $item = $items.GetFirst()
-                    while ($item -and $n -lt $limit) { & $add $item $f; $n++; $item = $items.GetNext() }
-                    continue
-                } catch {
-                    # The store says it is indexed but the index cannot answer (catalog broken, rebuilding): scan.
-                    if (-not $indexed -or -not $bodyNeeded) { throw }
-                }
+                # A store that says it is indexed but whose index cannot answer (catalog broken, rebuilding) is scanned.
+                $ok = $false
+                try { & $take (Get-Restricted $f (& $join $conds)) $f; $ok = $true } catch { }
+                if ($ok -and -not $freeAddr) { continue }
+                if ($ok) { $scanFolders.Add($f); continue }   # the index has no recipient addresses
             }
-            # No index for this mailbox: headers in every mail, then the body of the newest mails within the budget.
-            $scan.folders++
+            # No index for this mailbox: the headers of every mail here, the body below.
+            $indexOff = $true
+            $scanFolders.Add($f)
             if ($headerCond -and -not $bodyOps.Count) {
                 $conds = [System.Collections.Generic.List[string]]::new($plain); $conds.Add($headerCond)
-                $items = Get-Restricted $f (& $join $conds)
-                $n = 0; $item = $items.GetFirst()
-                while ($item -and $n -lt $limit) { & $add $item $f; $n++; $item = $items.GetNext() }
-            }
-            if ($plain.Count) { $items = Get-Restricted $f (& $join $plain) }
-            else { $items = $f.Items; $items.Sort('[ReceivedTime]', $true) }
-            $item = $items.GetFirst()
-            while ($item) {
-                if ($clock.ElapsedMilliseconds -ge $BodyScanBudgetMs) { $scan.complete = $false; break }
-                $scan.scanned++
-                $body = [string](Get-Prop $item 'Body')
-                $hit = $true
-                foreach ($nd in $bodyOps) { if ($body.IndexOf($nd, [StringComparison]::OrdinalIgnoreCase) -lt 0) { $hit = $false; break } }
-                if ($hit -and $q) {
-                    # Without body: terms the header matches were found by the restriction above; with them the free
-                    # text may sit in a header field or in the body, so both are checked here.
-                    $hay = if ($searchBody) { $body } else { '' }
-                    if ($bodyOps.Count -and $headerProps.Count) {
-                        $hay = ((@($headerProps | ForEach-Object { [string](Get-Prop $item $_) }) -join ' ') + ' ' + $hay)
-                    }
-                    $hit = $hay.IndexOf($free, [StringComparison]::OrdinalIgnoreCase) -ge 0
-                }
-                if ($hit) { & $add $item $f }
-                $item = $items.GetNext()
+                & $take (Get-Restricted $f (& $join $conds)) $f
             }
         } catch {
             # One unreadable folder (e.g. an unsynced IMAP folder) must not fail the whole search.
-            $skipped.Add([ordered]@{ folder = Get-FolderPath $f; error = $_.Exception.Message })
+            & $skip $f $_.Exception.Message
         }
     }
-    $sorted = @($hits | Sort-Object { $_.received } -Descending | Select-Object -First $limit)
+
+    # Body without the index: newest mails first across all folders, in received-date windows, until the budget is
+    # spent; then every mail since the start of the last finished window has been read.
+    $scan = [ordered]@{ scanned = 0; complete = $true; since = $null }
+    if ($recipNeeded -and $scanFolders.Count -gt 1) {
+        # A recipient address is most often in mail the user sent: Sent Items are read first in every window.
+        $sentIds = @{}
+        foreach ($st in (Get-Namespace).Stores) { try { $sentIds[[string]$st.GetDefaultFolder(5).EntryID] = $true } catch { } }
+        $sentFirst = [System.Collections.Generic.List[object]]::new()
+        foreach ($f in $scanFolders) { if ($sentIds.ContainsKey([string](Get-Prop $f 'EntryID'))) { $sentFirst.Add($f) } }
+        foreach ($f in $scanFolders) { if (-not $sentIds.ContainsKey([string](Get-Prop $f 'EntryID'))) { $sentFirst.Add($f) } }
+        $scanFolders = $sentFirst
+    }
+    if ($scanFolders.Count) {
+        $clock = Get-ScanClock
+        $now = Get-Date
+        $floor = $fromDt
+        if ($sinceDays) { $sd = $now.AddDays(-[double]$sinceDays); if (-not $floor -or $sd -gt $floor) { $floor = $sd } }
+        $upper = if ($toDt -and $toDt -lt $now) { $toDt } else { $null }
+        $broken = @{}
+        :windows foreach ($days in $ScanWindowDays) {
+            $lower = if ($days) { $now.AddDays(-$days) } else { $null }
+            if ($upper -and $lower -and $lower -ge $upper) { continue }
+            foreach ($f in $scanFolders) {
+                $fid = [string](Get-Prop $f 'EntryID')
+                if ($broken.ContainsKey($fid)) { continue }
+                $conds = [System.Collections.Generic.List[string]]::new($plain)
+                if ($lower) { $conds.Add("`"urn:schemas:httpmail:datereceived`" >= '$(& $utc $lower)'") }
+                if ($upper) { $conds.Add("`"urn:schemas:httpmail:datereceived`" < '$(& $utc $upper)'") }
+                try {
+                    if ($conds.Count) { $items = Get-Restricted $f (& $join $conds) }
+                    else { $items = $f.Items; $items.Sort('[ReceivedTime]', $true) }
+                    $item = $items.GetFirst()
+                    while ($item) {
+                        if ($clock.ElapsedMilliseconds -ge $BodyScanBudgetMs) { $scan.complete = $false; break windows }
+                        $scan.scanned++
+                        $body = if ($bodyNeeded) { [string](Get-Prop $item 'Body') } else { '' }
+                        $recips = if ($recipNeeded) { Get-RecipientText $item } else { '' }
+                        $hit = $true
+                        foreach ($nd in $bodyOps) { if ($body.IndexOf($nd, [StringComparison]::OrdinalIgnoreCase) -lt 0) { $hit = $false; break } }
+                        if ($hit) { foreach ($v in $addrOps) { if ($recips.IndexOf($v, [StringComparison]::OrdinalIgnoreCase) -lt 0) { $hit = $false; break } } }
+                        if ($hit -and $q) {
+                            # The restriction above found the header matches of mails without body:/to: terms; here the
+                            # free text may sit in a header field, the body or (an address) the recipients.
+                            $hay = if ($searchBody) { $body } else { '' }
+                            if (($bodyOps.Count -or $addrOps.Count) -and $headerProps.Count) {
+                                $hay = ((@($headerProps | ForEach-Object { [string](Get-Prop $item $_) }) -join ' ') + ' ' + $hay)
+                            }
+                            if ($freeAddr) { $hay = $hay + ' ' + $recips }
+                            $hit = $hay.IndexOf($free, [StringComparison]::OrdinalIgnoreCase) -ge 0
+                        }
+                        if ($hit) { & $add $item $f }
+                        $item = $items.GetNext()
+                    }
+                } catch {
+                    $broken[$fid] = $true
+                    & $skip $f $_.Exception.Message
+                }
+            }
+            $scan.since = $lower
+            if (-not $lower -or ($floor -and $lower -le $floor)) { break }
+            $upper = $lower
+        }
+    }
+    $sorted = [System.Collections.Generic.List[object]]::new()
+    $same = @{}
+    foreach ($h in @($hits | Sort-Object t -Descending)) {
+        if ($sorted.Count -ge $limit) { break }
+        $s = Get-MailSummary $h.item
+        # Gmail in Outlook keeps one mail in several folders ([Gmail]/All Mail, Important): list it once.
+        $key = [string]$s['subject'] + '|' + $s['received'] + '|' + $s['from_email']
+        if ($same.ContainsKey($key)) { continue }
+        $same[$key] = $true
+        $s['folder'] = Get-FolderPath $h.f
+        $sorted.Add($s)
+    }
     $result = [ordered]@{
         query = $query; searched_folders = $folders.Count; skipped_folders = $skipped
         count = $sorted.Count; mails = $sorted
     }
-    if ($scan.folders) {
-        $result['body_search'] = [ordered]@{ index = 'off'; mails_scanned = $scan.scanned; complete = $scan.complete }
-        $what = if ($sinceDays -or $fromDt -or $toDt) { 'mails of the date range' } else { 'mails' }
+    if (-not $folderArg) {
+        $result['folders_note'] = 'All mail folders of all accounts (Sent Items included; Deleted Items, Junk and the Outbox ' +
+            'left out: name them as folder to search there). Each mail names its folder.'
+    }
+    if ($scanFolders.Count) {
+        $what = if ($bodyNeeded -and $recipNeeded) { 'the body and recipients' } elseif ($recipNeeded) { 'the recipients' } else { 'the body' }
+        $why = if ($indexOff) { 'The Windows Search index is off for this mailbox' } else { 'Recipient addresses are not in the search index' }
+        $result['body_search'] = [ordered]@{
+            index = if ($indexOff) { 'off' } else { 'on' }; mails_scanned = $scan.scanned; complete = $scan.complete
+            body_searched_since = if ($scan.since -and -not $scan.complete) { $scan.since.ToString('yyyy-MM-dd') } else { $null }
+        }
+        $range = if ($sinceDays -or $fromDt -or $toDt) { ' of the date range' } else { '' }
         $result['note'] = if ($scan.complete) {
-            "The Windows Search index is off for this mailbox, so the body was read mail by mail: all $($scan.scanned) $what were searched."
+            "$why, so each mail was read one by one ($what): all $($scan.scanned) mails$range were searched."
         } else {
-            "The Windows Search index is off for this mailbox. Subject, sender and recipients were searched in all mails, " +
-            "but the body only in the newest $($scan.scanned) $what (time limit). Tell the user the body search is " +
-            "incomplete; narrow with date_from/date_to, read:no, from: or subject: to reach older mails (these need no " +
-            "index). The user can repair the index in " +
-            "Windows Indexing Options (Outlook: Search > Search Tools > Indexing Status)."
+            $part = if ($scan.since) { "in the mails received since $($scan.since.ToString('yyyy-MM-dd')) ($($scan.scanned) mails)" }
+                    else { "only in the newest $($scan.scanned) mails$range" }
+            $fix = if ($indexOff) { ' The user can repair the index in Windows Indexing Options (Outlook: Search > Search Tools > Indexing Status).' } else { '' }
+            "$why. Subject, sender and recipient names were searched in all mails, " +
+            "but $what $part (time limit). Tell the user the search is incomplete; to reach older mails narrow " +
+            "with date_from/date_to, from: or subject: (these need no index).$fix"
         }
     }
-    $hint = Get-ThreadHint $sorted
+    Limit-ResultSize $result 'mails' 'Narrow the search with from:, subject:, date_from/date_to or a smaller limit.'
+    $hint = Get-ThreadHint $result['mails']
     if ($hint) { $result['thread_hint'] = $hint }
     if (-not $sorted.Count) {
         $result['hint'] = 'No match. Use a shorter distinctive word or narrow with from:, subject:, read:no; ' +
@@ -1084,7 +1284,9 @@ function Invoke-GetThread($a) {
             quoted_chars_removed = $text.quoted_chars_removed
         })
     }
-    return [ordered]@{ method = $method; total_found = $members.Count; count = $mails.Count; mails = $mails }
+    $result = [ordered]@{ method = $method; total_found = $members.Count; count = $mails.Count; mails = $mails }
+    Limit-ResultSize $result 'mails' 'They are the oldest of the thread; read one with read_mail.' -FromStart
+    return $result
 }
 
 function Invoke-SearchContacts($a) {
@@ -1229,34 +1431,186 @@ function Get-CalendarItems($folder, [datetime]$start, [datetime]$end) {
     return , $items.Restrict($filter)
 }
 
-function Invoke-ListCalendar($a) {
-    $back = [double](Get-Arg $a 'days_back' 0)
-    $ahead = [double](Get-Arg $a 'days_ahead' 7)
-    $limit = [Math]::Min([int](Get-Arg $a 'limit' 100), 500)
-    $start = (Get-Date).Date.AddDays(-$back)
-    $end = (Get-Date).Date.AddDays($ahead + 1)
-    $folder = Resolve-Calendar $a
-
-    $found = Get-CalendarItems $folder $start $end
-    $out = [System.Collections.Generic.List[object]]::new()
-    $item = $found.GetFirst()
-    while ($item -and $out.Count -lt $limit) {
-        $busy = Get-Prop $item 'BusyStatus'
-        $out.Add([ordered]@{
-            subject   = Get-Prop $item 'Subject'
-            start     = Format-Date (Get-Prop $item 'Start')
-            end       = Format-Date (Get-Prop $item 'End')
-            all_day   = [bool](Get-Prop $item 'AllDayEvent')
-            location  = Get-Prop $item 'Location'
-            organizer = Get-Prop $item 'Organizer'
-            show_as   = if ($null -ne $busy -and $ShowAs.ContainsKey([int]$busy)) { $ShowAs[[int]$busy] } else { $null }
-            is_meeting = ((Get-Prop $item 'MeetingStatus') -ne 0)
-            recurring = [bool](Get-Prop $item 'IsRecurring')
-            id        = Get-ItemId $item
-        })
-        $item = $found.GetNext()
+# QAP-92: attendees and their answers. Outlook keeps the answers of the others only in the organizer's copy of a
+# meeting; an invitee sees "none" for everyone, which must not be read as "nobody answered".
+$ResponseName = @{ 0 = 'none'; 1 = 'organizer'; 2 = 'tentative'; 3 = 'accepted'; 4 = 'declined'; 5 = 'not_responded' }
+$AttendeeType = @{ 0 = 'organizer'; 1 = 'required'; 2 = 'optional'; 3 = 'resource' }
+function Get-EventPeople($item, [int]$max) {
+    $people = [System.Collections.Generic.List[object]]::new()
+    $counts = [ordered]@{ accepted = 0; tentative = 0; declined = 0; not_responded = 0 }
+    $total = 0
+    $recips = Get-Prop $item 'Recipients'
+    $organizer = [string](Get-Prop $item 'Organizer')
+    if ($recips) {
+        foreach ($r in $recips) {
+            $total++
+            $code = [int](Get-Prop $r 'MeetingResponseStatus')
+            $resp = if ($ResponseName.ContainsKey($code)) { $ResponseName[$code] } else { 'none' }
+            # The organizer is listed among the attendees with no answer of its own.
+            if ($organizer -and [string](Get-Prop $r 'Name') -eq $organizer) { $resp = 'organizer' }
+            if ($resp -eq 'none') { $resp = 'not_responded' }
+            if ($counts.Contains($resp)) { $counts[$resp]++ }
+            if ($people.Count -lt $max) {
+                $type = [int](Get-Prop $r 'Type')
+                $people.Add([ordered]@{
+                    name = Get-Prop $r 'Name'; email = Get-RecipientSmtp $r
+                    type = if ($AttendeeType.ContainsKey($type)) { $AttendeeType[$type] } else { $null }; response = $resp
+                })
+            }
+        }
     }
-    return [ordered]@{ calendar = Get-FolderPath $folder; from = $start.ToString('yyyy-MM-dd'); to = $end.AddDays(-1).ToString('yyyy-MM-dd'); count = $out.Count; events = $out }
+    return @{ list = $people; total = $total; counts = $counts }
+}
+
+function Get-EventSummary($item, [int]$maxPeople) {
+    $busy = Get-Prop $item 'BusyStatus'
+    $mine = [int](Get-Prop $item 'ResponseStatus')
+    $isMeeting = ((Get-Prop $item 'MeetingStatus') -ne 0)
+    $isOrganizer = (-not $isMeeting) -or $mine -eq 1
+    $e = [ordered]@{
+        subject    = Get-Prop $item 'Subject'
+        start      = Format-Date (Get-Prop $item 'Start')
+        end        = Format-Date (Get-Prop $item 'End')
+        all_day    = [bool](Get-Prop $item 'AllDayEvent')
+        location   = Get-Prop $item 'Location'
+        organizer  = Get-Prop $item 'Organizer'
+        show_as    = if ($null -ne $busy -and $ShowAs.ContainsKey([int]$busy)) { $ShowAs[[int]$busy] } else { $null }
+        is_meeting = $isMeeting
+        recurring  = [bool](Get-Prop $item 'IsRecurring')
+        categories = Get-Prop $item 'Categories'
+        calendar   = Get-FolderPath (Get-Prop $item 'Parent')
+        id         = Get-ItemId $item
+    }
+    if ($isMeeting) {
+        $e['is_organizer'] = $isOrganizer
+        # MeetingStatus 5/7: the organizer cancelled it.
+        $e['cancelled'] = (Get-Prop $item 'MeetingStatus') -in @(5, 7)
+        if (-not $isOrganizer) { $e['my_response'] = if ($ResponseName.ContainsKey($mine)) { $ResponseName[$mine] } else { $null } }
+        $p = Get-EventPeople $item $maxPeople
+        $e['attendee_count'] = $p.total
+        $e['attendees'] = $p.list
+        if ($p.total -gt $p.list.Count) { $e['attendees_cut'] = "$($p.total - $p.list.Count) more; read_event lists all" }
+        if ($isOrganizer) { $e['responses'] = $p.counts }
+        else { $e['responses'] = 'unknown: only the organizer''s calendar keeps the attendees'' answers' }
+    }
+    return $e
+}
+
+# Every calendar of every mailbox (QAP-92: an event in a second account's calendar was missed). Holiday and
+# birthday calendars are included; Deleted Items is not.
+function Get-AllCalendars {
+    $list = [System.Collections.Generic.List[object]]::new()
+    foreach ($store in (Get-Namespace).Stores) {
+        if ((Get-Prop $store 'ExchangeStoreType') -eq 2) { continue }  # olExchangePublicFolder
+        $deleted = $null
+        try { $deleted = [string]$store.GetDefaultFolder($OlFolderDeleted).EntryID } catch { }
+        $root = $null
+        try { $root = $store.GetRootFolder() } catch { continue }
+        $stack = [System.Collections.Generic.Stack[object]]::new()
+        foreach ($c in $root.Folders) { $stack.Push(@($c, 1)) }
+        while ($stack.Count) {
+            $pair = $stack.Pop(); $f = $pair[0]; $depth = $pair[1]
+            if ([string](Get-Prop $f 'EntryID') -eq $deleted) { continue }
+            if ((Get-Prop $f 'DefaultItemType') -eq $OlAppointmentItem) { $list.Add($f) }
+            if ($depth -lt 4) { $children = Get-Prop $f 'Folders'; if ($children) { foreach ($c in $children) { $stack.Push(@($c, ($depth + 1))) } } }
+        }
+    }
+    return , $list
+}
+
+function Invoke-ListCalendar($a) {
+    $limit = [Math]::Min([int](Get-Arg $a 'limit' 100), 500)
+    $dateFrom = Get-Arg $a 'date_from'; $dateTo = Get-Arg $a 'date_to'
+    if ($dateFrom -or $dateTo) {
+        $start = if ($dateFrom) { (ConvertTo-LocalDate $dateFrom 'date_from').Date } else { (Get-Date).Date }
+        $end = if ($dateTo) { (ConvertTo-LocalDate $dateTo 'date_to').Date.AddDays(1) } else { $start.AddDays(8) }
+        if ($start -ge $end) { throw "date_from must be before date_to" }
+    } else {
+        $back = [double](Get-Arg $a 'days_back' 0)
+        $ahead = [double](Get-Arg $a 'days_ahead' 7)
+        $start = (Get-Date).Date.AddDays(-$back)
+        $end = (Get-Date).Date.AddDays($ahead + 1)
+    }
+    $query = ([string](Get-Arg $a 'query' '')).Trim()
+    $one = (Get-Arg $a 'calendar') -or (Get-Arg $a 'owner')
+    $folders = if ($one) { , @(Resolve-Calendar $a) } else { Get-AllCalendars }
+
+    $rows = [System.Collections.Generic.List[object]]::new()
+    $seen = @{}
+    $skipped = [System.Collections.Generic.List[object]]::new()
+    foreach ($folder in $folders) {
+        try {
+            $found = Get-CalendarItems $folder $start $end
+            $item = $found.GetFirst()
+            $n = 0
+            while ($item -and $n -lt 2000) {
+                $n++
+                $subject = [string](Get-Prop $item 'Subject')
+                $match = (-not $query) -or (@($subject, [string](Get-Prop $item 'Location'), [string](Get-Prop $item 'Organizer')) |
+                    Where-Object { $_.IndexOf($query, [StringComparison]::OrdinalIgnoreCase) -ge 0 }).Count -gt 0
+                if ($match) {
+                    $st = Get-Prop $item 'Start'
+                    # The same meeting in two accounts' calendars is listed once.
+                    $key = $subject + '|' + (Format-Date $st) + '|' + (Format-Date (Get-Prop $item 'End'))
+                    if (-not $seen.ContainsKey($key)) {
+                        $seen[$key] = $true
+                        $rows.Add([pscustomobject]@{ t = [datetime]$st; e = (Get-EventSummary $item 15) })
+                    }
+                }
+                $item = $found.GetNext()
+            }
+        } catch {
+            $skipped.Add([ordered]@{ calendar = Get-FolderPath $folder; error = $_.Exception.Message })
+        }
+    }
+    $events = [System.Collections.Generic.List[object]]::new()
+    foreach ($r in @($rows | Sort-Object t | Select-Object -First $limit)) { $events.Add($r.e) }
+    $result = [ordered]@{
+        from = $start.ToString('yyyy-MM-dd'); to = $end.AddDays(-1).ToString('yyyy-MM-dd'); count = $events.Count; events = $events
+    }
+    if ($one) { $result.Insert(0, 'calendar', (Get-FolderPath $folders[0])) }
+    else {
+        $result.Insert(0, 'calendars', @($folders | ForEach-Object { Get-FolderPath $_ }))
+        $result['note'] = 'All calendars of all accounts; each event names its calendar.'
+    }
+    if ($query) { $result['query'] = $query }
+    if ($skipped.Count) { $result['skipped_calendars'] = $skipped }
+    if ($rows.Count -gt $events.Count) { $result['more'] = "$($rows.Count - $events.Count) later events left out by limit." }
+    Limit-ResultSize $result 'events' 'Use a shorter date range or query.'
+    return $result
+}
+
+# One calendar item in full: all attendees with their answers, recurrence, the description (agenda, meeting link).
+# A meeting request or answer mail (from list_mail) opens the calendar item it belongs to.
+function Invoke-ReadEvent($a) {
+    $item = Get-ItemById (Get-Arg $a 'id')
+    $class = [int](Get-Prop $item 'Class')
+    if ($class -ge 53 -and $class -le 57) {
+        $appt = $null
+        try { $appt = $item.GetAssociatedAppointment($false) } catch { }
+        if (-not $appt) { throw "This meeting mail has no calendar item (it may have been declined or deleted)." }
+        $item = $appt
+    } elseif ($class -ne 26) { throw "This id is not a calendar item; use read_mail for a mail." }
+    $maxChars = [int](Get-Arg $a 'max_chars' 8000)
+    $e = Get-EventSummary $item 200
+    if ($e['recurring']) {
+        try {
+            $rp = $item.GetRecurrencePattern()
+            $types = @{ 0 = 'daily'; 1 = 'weekly'; 2 = 'monthly'; 3 = 'monthly_nth'; 5 = 'yearly'; 6 = 'yearly_nth' }
+            $e['recurrence'] = [ordered]@{
+                type = $types[[int]$rp.RecurrenceType]; interval = $rp.Interval
+                from = Format-Date $rp.PatternStartDate; until = if ($rp.NoEndDate) { $null } else { Format-Date $rp.PatternEndDate }
+            }
+        } catch { }
+    }
+    $body = [string](Get-Prop $item 'Body')
+    $e['body_truncated'] = $body.Length -gt $maxChars
+    $e['body'] = if ($body.Length -gt $maxChars) { $body.Substring(0, $maxChars) } else { $body }
+    $atts = [System.Collections.Generic.List[object]]::new()
+    $attColl = Get-Prop $item 'Attachments'
+    if ($attColl) { foreach ($att in $attColl) { $atts.Add([ordered]@{ index = $att.Index; name = $att.FileName; size = $att.Size }) } }
+    $e['attachments'] = $atts
+    return $e
 }
 
 function Merge-Intervals($list) {
@@ -1767,22 +2121,23 @@ $Tools = @(
         name = 'search_mail'
         description = 'Search mails with Outlook search syntax. Plain words: case-insensitive substring of subject, ' +
             'sender and recipients, and the body through the Windows Search index (word prefix; several words = phrase; ' +
-            'without the index the newest mails are read for up to 20 s and the result says so in note). ' +
+            'without the index the newest mails are read for up to 15 s and the result says so in note). ' +
             'Narrow with from:, to:, cc:, subject:, body:, hasattachments:yes, read:no (unread); quote phrases ' +
             '(subject:"Offer list"); terms combine with AND. Example: from:ayse subject:"teklif" read:no.'
         annotations = New-ReadAnnotations 'Search mails'
         inputSchema = @{ type = 'object'; required = @('query'); properties = [ordered]@{
             query              = @{ type = 'string'; description = 'Words and/or from:, to:, cc:, subject:, body:, hasattachments:yes, read:no. ' +
                 'May be empty when date_from/date_to is given (all mails of that range).' }
-            folder             = @{ type = 'string'; default = 'inbox' }
+            folder             = @{ type = 'string'; description = 'Omit to search all mail folders of all accounts (Sent Items included; ' +
+                'Deleted Items, Junk and the Outbox only when named). An account name searches that account''s mail folders.' }
             include_subfolders = @{ type = 'boolean'; default = $false }
             fields             = @{ type = 'string'; enum = @('all', 'subject', 'from', 'body'); default = 'all' }
             since_days         = @{ type = 'number'; description = 'Only mails received in the last N days.' }
             date_from          = @{ type = 'string'; description = 'Only mails received from this local time on: yyyy-MM-dd or yyyy-MM-ddTHH:mm.' }
             date_to            = @{ type = 'string'; description = 'Only mails received before this local time; a bare yyyy-MM-dd includes that day.' }
             body_substring     = @{ type = 'boolean'; default = $false; description = 'Exact substring match in the body: reads the newest mails one by one ' +
-                'for up to 20 s (the result says how many). Use when the indexed search misses.' }
-            limit              = @{ type = 'integer'; default = 20; maximum = 200 }
+                'for up to 15 s (the result says how many). Use when the indexed search misses.' }
+            limit              = @{ type = 'integer'; default = 20; maximum = 50 }
         } }
     }
     @{
@@ -1838,16 +2193,31 @@ $Tools = @(
     }
     @{
         name = 'list_calendar'
-        description = 'List calendar events (recurring instances expanded) in a day window. Default calendar ' +
-            'unless calendar (path from list_calendars) or owner (someone else''s shared Exchange ' +
-            'calendar) is given.'
+        description = 'List calendar events (recurring instances expanded) of all calendars of all accounts, unless ' +
+            'calendar (path from list_calendars) or owner (someone else''s shared Exchange calendar) is given. ' +
+            'Meetings carry attendees with their answers (accepted/tentative/declined/not_responded), my_response ' +
+            'and, when the user organized it, counts in responses. read_event gives one event in full.'
         annotations = New-ReadAnnotations 'List calendar events'
         inputSchema = @{ type = 'object'; properties = [ordered]@{
             days_back  = @{ type = 'number'; default = 0 }
             days_ahead = @{ type = 'number'; default = 7 }
+            date_from  = @{ type = 'string'; description = 'yyyy-MM-dd; with date_to instead of days_back/days_ahead (both days included).' }
+            date_to    = @{ type = 'string'; description = 'yyyy-MM-dd.' }
+            query      = @{ type = 'string'; description = 'Only events whose subject, location or organizer contains this text.' }
             limit      = @{ type = 'integer'; default = 100 }
             calendar   = @{ type = 'string'; description = 'Calendar path from list_calendars.' }
             owner      = @{ type = 'string'; description = 'Address or name of a person whose shared calendar to read (Exchange).' }
+        } }
+    }
+    @{
+        name = 'read_event'
+        description = 'Read one calendar event in full: all attendees with their answers, recurrence, description ' +
+            '(agenda, meeting link) and attachments. Takes an id from list_calendar or create_event, or the id of a ' +
+            'meeting request mail.'
+        annotations = New-ReadAnnotations 'Read a calendar event'
+        inputSchema = @{ type = 'object'; required = @('id'); properties = [ordered]@{
+            id        = @{ type = 'string' }
+            max_chars = @{ type = 'integer'; default = 8000; description = 'Longest description returned.' }
         } }
     }
     @{
@@ -1954,6 +2324,7 @@ $Handlers = @{
     save_attachments    = { param($a) Invoke-SaveAttachments $a }
     list_calendars      = { param($a) Invoke-ListCalendars $a }
     list_calendar       = { param($a) Invoke-ListCalendar $a }
+    read_event          = { param($a) Invoke-ReadEvent $a }
     free_busy           = { param($a) Invoke-FreeBusy $a }
     create_draft        = { param($a) Invoke-CreateDraft $a }
     send_mail           = { param($a) Invoke-SendMail $a }
@@ -2019,7 +2390,7 @@ function Invoke-Tool($params) {
                 throw
             }
         }
-        return @{ content = @(@{ type = 'text'; text = (ConvertTo-JsonText $result 20) }); isError = $false }
+        return @{ content = @(@{ type = 'text'; text = (ConvertTo-ToolText $result) }); isError = $false }
     } catch {
         Write-Log "$name failed: $($_.Exception.Message)"
         $msg = $_.Exception.Message

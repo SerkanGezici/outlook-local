@@ -20,7 +20,7 @@ from mcp_client import (HOOK, ON_WSL, ROOT, SERVER, Checks, Client, launch_comma
                         refused, run_library, server_env, shells, win_path)
 
 READ_TOOLS = {"list_folders", "list_accounts", "list_mail", "search_mail", "read_mail", "get_thread",
-              "search_contacts", "list_calendars", "list_calendar", "free_busy"}
+              "search_contacts", "list_calendars", "list_calendar", "read_event", "free_busy"}
 WRITE_TOOLS = {"create_draft", "send_mail", "mark_mail", "move_mail", "delete_mail", "create_event",
                "send_meeting_invite", "save_attachments"}
 SEND_TOOLS = {"send_mail", "send_meeting_invite"}
@@ -247,21 +247,27 @@ SEARCH_MOCK = r"""
                 if (-not $st.indexed -or $st.ciBroken) { throw 'Restriction cannot use content indexer keywords. Instant search is not enabled for this store.' }
                 $w = $Matches[2]; return New-Coll @($this.list | Where-Object { $_.Subject -like "*$w*" -or $_.Body -like "*$w*" })
             }
-            if ($f -match "subject`" LIKE '%([^%]*)%'") { $w = $Matches[1]; return New-Coll @($this.list | Where-Object { $_.Subject -like "*$w*" }) }
-            return New-Coll $this.list
+            $l = $this.list
+            if ($f -match "datereceived`" >= '([^']+)'") { $d = [datetime]$Matches[1]; $l = @($l | Where-Object { $_.ReceivedTime.ToUniversalTime() -ge $d }) }
+            if ($f -match "datereceived`" < '([^']+)'") { $d = [datetime]$Matches[1]; $l = @($l | Where-Object { $_.ReceivedTime.ToUniversalTime() -lt $d }) }
+            if ($f -notmatch 'subject' -and $f -match "displayto`" LIKE '%([^%]*)%'") { $w = $Matches[1]; $l = @($l | Where-Object { $_.To -like "*$w*" }) }
+            if ($f -match "subject`" LIKE '%([^%]*)%'") { $w = $Matches[1]; $l = @($l | Where-Object { $_.Subject -like "*$w*" }) }
+            return New-Coll $l
         }
         $c
     }
     $mails = @(
-        [pscustomobject]@{ EntryID = 'A'; Subject = 'alpha offer'; Body = 'x'; SenderName = 's'; SenderEmailAddress = 's@x'; To = 't' },
-        [pscustomobject]@{ EntryID = 'B'; Subject = 'other'; Body = 'the ALPHA plan'; SenderName = 's'; SenderEmailAddress = 's@x'; To = 't' },
-        [pscustomobject]@{ EntryID = 'C'; Subject = 'none'; Body = 'nothing'; SenderName = 's'; SenderEmailAddress = 's@x'; To = 't' })
+        [pscustomobject]@{ EntryID = 'A'; ReceivedTime = (Get-Date).AddDays(-1); Subject = 'alpha offer'; Body = 'x'; SenderName = 's'; SenderEmailAddress = 's@x'; To = 't' },
+        [pscustomobject]@{ EntryID = 'B'; ReceivedTime = (Get-Date).AddDays(-1); Subject = 'other'; Body = 'the ALPHA plan'; SenderName = 's'; SenderEmailAddress = 's@x'; To = 't' },
+        [pscustomobject]@{ EntryID = 'C'; ReceivedTime = (Get-Date).AddDays(-1); Subject = 'none'; Body = 'nothing'; SenderName = 's'; SenderEmailAddress = 's@x'; To = 't'
+                              Recipients = @([pscustomobject]@{ Name = 'Sam'; Address = 'sam@example.com' }) })
     $folder = [pscustomobject]@{ Items = (New-Coll $mails); Store = [pscustomobject]@{ IsInstantSearchEnabled = $false } }
     function Resolve-Folder($p) { $folder }
     function Assert-MailFolder($f) { }
     function Get-SearchFolders($root, $recurse) { , @($folder) }
+    function Get-AllMailFolders { , @($folder) }
     function Get-FolderPath($f) { 'Store/Inbox' }
-    function Get-MailSummary($i) { [ordered]@{ id = $i.EntryID; received = '2026-12-18 10:00' } }
+    function Get-MailSummary($i) { [ordered]@{ id = $i.EntryID; subject = $i.Subject; from_email = 's@x'; received = '2026-12-18 10:00' } }
     $out = [ordered]@{}
     foreach ($case in @(
         @('off', $false, $false, @{ query = 'alpha' }, 20000),
@@ -270,9 +276,10 @@ SEARCH_MOCK = r"""
         @('budget', $false, $false, @{ query = 'alpha' }, 0),
         @('bodyop', $false, $false, @{ query = 'body:plan' }, 20000),
         @('subject_only', $false, $false, @{ query = 'alpha'; fields = 'subject' }, 20000),
-        @('range', $false, $false, @{ query = ''; date_from = '2026-12-01'; date_to = '2026-12-10' }, 20000),
+        @('range', $false, $false, @{ query = ''; date_from = (Get-Date).AddDays(-3).ToString('yyyy-MM-dd'); date_to = (Get-Date).ToString('yyyy-MM-dd') }, 20000),
         @('bad_range', $false, $false, @{ query = 'x'; date_from = '2026-12-10'; date_to = '2026-12-01' }, 20000),
-        @('empty', $false, $false, @{ query = '' }, 20000))) {
+        @('empty', $false, $false, @{ query = '' }, 20000),
+        @('to_addr', $true, $false, @{ query = 'to:sam@example.com' }, 20000))) {
         $st.filters = @(); $st.indexed = $case[1]; $st.ciBroken = $case[2]; $folder.Store.IsInstantSearchEnabled = $case[1]
         $BodyScanBudgetMs = $case[4]
         $r = try { Invoke-SearchMail $case[3] } catch { 'ERR ' + $_.Exception.Message }
@@ -450,14 +457,14 @@ def unit_checks(t, shell):
     # every mail, the body of the newest mails is read within a time budget, and the result says what was covered.
     res = run_library(shell, SEARCH_MOCK)
     t.check(res["off"]["ids"] == ["A", "B"] and res["off"]["skipped"] == 0
-            and res["off"]["body"] == {"index": "off", "mails_scanned": 3, "complete": True}
+            and res["off"]["body"] == {"index": "off", "mails_scanned": 3, "complete": True, "body_searched_since": None}
             and "all 3 mails were searched" in res["off"]["note"],
             "search_mail without the index finds header and body matches and says all mails were read", json.dumps(res["off"])[:500])
     t.check(res["on"]["ids"] == ["A", "B"] and res["on"]["body"] is None and res["on"]["skipped"] == 0,
             "search_mail with the index uses it (no scan)", json.dumps(res["on"])[:500])
     t.check(res["broken"]["ids"] == ["A", "B"] and res["broken"]["skipped"] == 0 and res["broken"]["body"]["index"] == "off",
             "search_mail falls back to the scan when the index cannot answer", json.dumps(res["broken"])[:500])
-    t.check(res["budget"]["ids"] == ["A"] and res["budget"]["body"] == {"index": "off", "mails_scanned": 0, "complete": False}
+    t.check(res["budget"]["ids"] == ["A"] and res["budget"]["body"] == {"index": "off", "mails_scanned": 0, "complete": False, "body_searched_since": None}
             and "only in the newest 0 mails" in res["budget"]["note"] and "incomplete" in res["budget"]["note"],
             "a spent scan budget keeps the header matches and says the body search is incomplete", json.dumps(res["budget"])[:500])
     t.check(res["bodyop"]["ids"] == ["B"], "body: term is matched by the scan without the index", json.dumps(res["bodyop"])[:400])
@@ -465,8 +472,11 @@ def unit_checks(t, shell):
             "a header-only search needs no index and no scan", json.dumps(res["subject_only"])[:400])
     rng = res["range"]
     t.check(isinstance(rng, dict) and rng["ids"] == ["A", "B", "C"]
-            and any(">= '2026-1" in f and "< '2026-12-1" in f for f in rng["filters"]),
+            and any(">= '20" in f and "< '20" in f for f in rng["filters"]),
             "date_from/date_to alone list the mails of that range (date_to includes its day)", json.dumps(rng)[:500])
+    t.check(res["to_addr"]["ids"] == ["C"] and res["to_addr"]["body"]["index"] == "on"
+            and "Recipient addresses" in res["to_addr"]["note"],
+            "to:<address> is matched in the recipients of each mail (also with the index on)", json.dumps(res["to_addr"])[:500])
     t.check(res["bad_range"] == "ERR date_from must be before date_to" and res["empty"] == "ERR query is required",
             "a reversed range or no terms is refused", json.dumps([res["bad_range"], res["empty"]]))
 

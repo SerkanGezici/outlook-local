@@ -16,12 +16,13 @@ Claude'un **bilgisayarınızda açık olan klasik Windows Outlook'unda** mail ok
 |---|---|
 | `list_folders`, `list_accounts` | Tüm hesapların klasörleri (okunmamış ve toplam sayılarıyla); profildeki hesaplar |
 | `list_mail` | Bir klasördeki en yeni mailler (yalnız okunmamışlar, son N gün); `offset` ile sayfalama; `conversation_id` / `conversation_topic` bir yazışmayı açmadan gruplar; `unread_only` hiçbir şey bulamazsa `hint` okunmamış maili olan klasörleri söyler |
-| `search_mail` | Outlook arama söz dizimi (`from:`, `to:`, `cc:`, `subject:`, `body:`, `hasattachments:yes`, `read:no`); düz kelimeler konu, gönderen ve alıcılarda alt dize, gövdede Windows Search dizini; tek klasör ya da bütün posta kutusu |
+| `search_mail` | Outlook arama söz dizimi (`from:`, `to:`, `cc:`, `subject:`, `body:`, `hasattachments:yes`, `read:no`); düz kelimeler konu, gönderen ve alıcılarda alt dize, gövdede Windows Search dizini (dizin yoksa en yeni mailler 15 sn içinde okunur, sonuç ne kadarının arandığını söyler); varsayılan olarak tüm hesapların tüm posta klasörleri, Gönderilmiş Öğeler dahil; `date_from`/`date_to` |
 | `read_mail` | Başlıklar, alıcılar, düz metin gövde, ekler. `strip_quoted` alıntılanmış eski yazışmayı atar. Okundu işaretlemez |
 | `get_thread` | Bir yazışmanın tamamı, eskiden yeniye, içindeki herhangi bir mailden |
 | `search_contacts` | Ad ya da şirketten e-posta adresi bulur (Kişiler klasörü + Outlook adres defteri / Exchange GAL) |
 | `save_attachments` | Ekleri `Downloads\outlook-mcp\<klasör>` altına kaydeder, üzerine yazmaz |
-| `list_calendars`, `list_calendar` | Takvim klasörleri; bir gün aralığındaki etkinlikler, bir iş arkadaşının paylaşılan Exchange takvimi dahil |
+| `list_calendars`, `list_calendar` | Takvim klasörleri; tüm takvimlerde bir gün ya da tarih aralığındaki etkinlikler, katılımcılar ve yanıtlarıyla; bir iş arkadaşının paylaşılan Exchange takvimi dahil |
+| `read_event` | Tek etkinliğin tamamı: katılımcılar ve yanıtları, tekrar, açıklama, ekler |
 | `free_busy` | Takviminizden ve katılımcıların uygunluk bilgisinden (Exchange) ortak boş zaman |
 
 **Yazma** (salt-okuma modunda gizlenir)

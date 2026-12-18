@@ -147,6 +147,10 @@ def run(t, shell):
                 hits, err = c.call("search_mail", query=q, limit=5, since_days=60)
                 t.check(err is None and any(m["id"] == first["id"] for m in hits["mails"]),
                         f"search_mail Outlook syntax '{q}'", err or json.dumps(hits)[:300])
+                hits, err = c.call("search_mail", query=word, limit=5, since_days=60)
+                t.check(err is None and hits["searched_folders"] > 1 and "folders_note" in hits,
+                        f"search_mail without folder searches all mail folders ({hits and hits['searched_folders']})",
+                        err or json.dumps(hits)[:300])
                 hits, err = c.call("search_mail", query="read:no", limit=50, since_days=60)
                 t.check(err is None and all(m["unread"] for m in hits["mails"]),
                         "search_mail read:no returns only unread", err or json.dumps(hits)[:300])
@@ -159,6 +163,12 @@ def run(t, shell):
         sent, err = c.call("list_mail", folder="sent", limit=30)
         me = sent["mails"][0]["from_email"] if sent and sent["count"] else None
         t.check(bool(me), "own address from Sent Items", err or "")
+        # QAP-91: a mail the user sent is found without naming the Sent folder.
+        sent_word = next((w for w in ((sent or {}).get("mails") or [{}])[0].get("subject", "").split() if len(w) >= 5), None)
+        if sent_word:
+            hits, err = c.call("search_mail", query=f'subject:"{sent_word}"', limit=10, since_days=60)
+            t.check(err is None and any(m["id"] == sent["mails"][0]["id"] for m in hits["mails"]),
+                    f"search_mail finds a sent mail without a folder ('{sent_word}')", err or json.dumps(hits)[:300])
 
         # strip_quoted on a sent reply: those carry the quoted thread below a reply header.
         replies = [m for m in (sent or {}).get("mails", []) if (m["subject"] or "").upper().startswith(REPLY_PREFIXES)]
@@ -217,10 +227,15 @@ def run(t, shell):
         default_cal = next((x["path"] for x in (cals or {}).get("calendars", []) if x["is_default"]), None)
         t.check(err is None and default_cal, "list_calendars has the default calendar", err or json.dumps(cals)[:300])
         cal, err = c.call("list_calendar", days_ahead=14)
-        t.check(err is None and "events" in cal, "list_calendar", err or "")
+        t.check(err is None and "events" in cal and default_cal in cal.get("calendars", []),
+                "list_calendar reads all calendars", err or json.dumps(cal)[:300])
         if default_cal:
             cal2, err = c.call("list_calendar", days_ahead=14, calendar=default_cal)
-            t.check(err is None and cal2["count"] == cal["count"], "list_calendar by path", err or "")
+            keys = {(e["subject"], e["start"]) for e in (cal or {}).get("events", [])}
+            t.check(err is None and cal2["calendar"] == default_cal and cal2["count"] <= cal["count"]
+                    and all((e["subject"], e["start"]) in keys for e in cal2["events"]),
+                    "list_calendar by path is part of all calendars", err or json.dumps(cal2)[:300])
+        t.check(len(json.dumps(cal or {})) < 40000, f"list_calendar answer stays short ({len(json.dumps(cal or {}))} chars)")
         fb, err = c.call("free_busy", days=3)
         t.check(err is None and fb["people"][0]["who"] == "me" and "common_free" in fb, "free_busy own calendar",
                 err or "")
@@ -239,6 +254,12 @@ def run(t, shell):
             listed, _ = c.call("list_calendar", days_ahead=4)
             t.check(any(e["subject"] == f"[MCP TEST] {TURKISH}" for e in (listed or {}).get("events", [])),
                     "created event appears in list_calendar")
+            q, err = c.call("list_calendar", date_from=day, date_to=day, query=TURKISH[:4])
+            t.check(err is None and [e["subject"] for e in q["events"]] == [f"[MCP TEST] {TURKISH}"],
+                    "list_calendar date_from/date_to + query", err or json.dumps(q)[:300])
+            ev, err = c.call("read_event", id=appt["id"])
+            t.check(err is None and ev["subject"] == f"[MCP TEST] {TURKISH}" and ev["body"].strip() == "test"
+                    and ev["is_meeting"] is False, "read_event on an appointment", err or json.dumps(ev)[:300])
             _, err = c.call("send_meeting_invite", confirm=True, event_id=appt["id"])
             t.check(refused(err, "not an unsent meeting"), "send_meeting_invite refuses a plain appointment", err or "")
         if me:
@@ -248,6 +269,12 @@ def run(t, shell):
                     "create_event with attendees saves an unsent meeting", err or json.dumps(meeting)[:300])
             if meeting:
                 created.append(meeting["id"])
+                ev, err = c.call("read_event", id=meeting["id"])
+                att = (ev or {}).get("attendees", [])
+                t.check(err is None and ev["is_meeting"] and ev["is_organizer"] and isinstance(ev["responses"], dict)
+                        and any((a["email"] or "").lower() == me.lower() for a in att)
+                        and all(a["response"] in ("organizer", "accepted", "tentative", "declined", "not_responded") for a in att),
+                        "read_event lists attendees with their answers", err or json.dumps(ev)[:400])
                 # Never confirm=True on a real meeting here: that would send invitations.
                 _, err = c.call("send_meeting_invite", event_id=meeting["id"])
                 t.check(refused(err, "confirm must be true"), "send_meeting_invite needs confirm", err or "")

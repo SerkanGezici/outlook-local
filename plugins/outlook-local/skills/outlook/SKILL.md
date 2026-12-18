@@ -10,7 +10,7 @@ The tools talk to the Outlook that is open on this Windows PC. Nothing goes thro
 ## Reading
 
 - Start with `list_mail` (newest first; `unread_only`, `since_days`; page with `offset` = the previous `next_offset`) or `search_mail`. Both return `id`s for `read_mail`; pass an `id` exactly as returned (a changed or cut id fails with "id not found"). If `unread_only` returns nothing, its `hint` names the folders that do have unread mail: report those, never an empty or invented list.
-- `search_mail` takes Outlook search syntax: `from:`, `to:`, `cc:`, `subject:`, `body:`, `hasattachments:yes`, `read:no` (unread), quoted phrases, terms combined with AND (e.g. `from:ayse subject:"teklif" read:no`). Plain words match subject, sender and recipients as substrings and the body through the Windows Search index (word prefix; several words are a phrase). Pass a store name as `folder` with `include_subfolders` to search a whole mailbox. Use `body_substring` only when the indexed search misses: it scans every item and can take minutes.
+- `search_mail` takes Outlook search syntax: `from:`, `to:`, `cc:`, `subject:`, `body:`, `hasattachments:yes`, `read:no` (unread), quoted phrases, terms combined with AND (e.g. `from:ayse subject:"teklif" read:no`). Plain words match subject, sender and recipients as substrings and the body through the Windows Search index (word prefix; several words are a phrase). With no `folder` it searches every mail folder of every account (Sent Items included; Deleted Items, Junk and the Outbox only when named), and each mail names its folder. `date_from`/`date_to` narrow by received date; with a date range `query` may be empty. When the result has `note` (no Windows Search index, body only partly searched), tell the user. `cut_for_size` means the answer was cut: narrow the search instead of repeating it.
 - For a whole conversation use `get_thread` with any mail id in it (quoted history stripped by default). For one long mail use `read_mail` with `strip_quoted: true`; forwarded mails are always kept whole.
 - `read_mail` and `get_thread` do not mark mail as read.
 - The Outbox is never read or searched: touching a queued mail there makes Outlook stop sending it.
@@ -36,7 +36,7 @@ Only when the user asked for it, and on the mails they meant:
 
 ## Calendar
 
-- `list_calendar` shows events in a day window; `calendar` (path from `list_calendars`) or `owner` (someone's shared Exchange calendar) picks another calendar.
+- `list_calendar` shows the events of all calendars of all accounts in a day window (`days_back`/`days_ahead` or `date_from`/`date_to`; `query` filters by subject, location or organizer); `calendar` (path from `list_calendars`) or `owner` (someone's shared Exchange calendar) picks one calendar. Meetings carry `attendees` with each answer and `my_response`; `responses` counts answers only when the user organized the meeting (an invitee's copy does not know the others' answers: say so, do not report "nobody answered"). `read_event` gives one event in full: all attendees, recurrence, description (agenda, meeting link).
 - `free_busy` finds common free time in working hours from the user's calendar and, on Exchange, the attendees' free/busy. People with an `error` are not counted.
 - `create_event` with local times (`yyyy-MM-ddTHH:mm`). Without attendees it is a private appointment. With attendees it is saved as a meeting whose invitations are NOT sent: show it, and call `send_meeting_invite` with `confirm: true` only on the user's explicit request.
 
