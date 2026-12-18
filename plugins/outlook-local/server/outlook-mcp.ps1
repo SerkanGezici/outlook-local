@@ -28,7 +28,7 @@ $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 
-$ServerVersion = '1.5.0'
+$ServerVersion = '1.5.1'
 $IsPS7 = $PSVersionTable.PSVersion.Major -ge 7
 if (-not $IsPS7) { Add-Type -AssemblyName System.Web.Extensions }
 $JsonHasDateKind = $IsPS7 -and (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
@@ -808,13 +808,21 @@ function Split-SearchQuery([string]$query) {
     return @{ ops = $ops; free = ($free -join ' ').Trim() }
 }
 
-function Get-OpCondition([string]$key, [string]$val) {
+# With the Windows Search index ($ci) text fields use it (word prefix; several words = phrase): a substring LIKE makes
+# Outlook read every item (9.4 s against 1.1 s over 11 folders of 230k mails).
+function Get-TextMatch([string]$prop, [string]$v, [bool]$ci) {
+    if (-not $ci) { return "`"$prop`" LIKE '%$v%'" }
+    if ($v -match '\s') { return "`"$prop`" ci_phrasematch '$v'" }
+    return "`"$prop`" ci_startswith '$v'"
+}
+
+function Get-OpCondition([string]$key, [string]$val, [bool]$ci = $false) {
     $v = $val.Replace("'", "''")
     switch ($key) {
-        'from'    { return "(`"urn:schemas:httpmail:fromname`" LIKE '%$v%' OR `"urn:schemas:httpmail:fromemail`" LIKE '%$v%')" }
-        'to'      { return "`"urn:schemas:httpmail:displayto`" LIKE '%$v%'" }
-        'cc'      { return "`"urn:schemas:httpmail:displaycc`" LIKE '%$v%'" }
-        'subject' { return "`"urn:schemas:httpmail:subject`" LIKE '%$v%'" }
+        'from'    { return "($(Get-TextMatch 'urn:schemas:httpmail:fromname' $v $ci) OR $(Get-TextMatch 'urn:schemas:httpmail:fromemail' $v $ci))" }
+        'to'      { return Get-TextMatch 'urn:schemas:httpmail:displayto' $v $ci }
+        'cc'      { return Get-TextMatch 'urn:schemas:httpmail:displaycc' $v $ci }
+        'subject' { return Get-TextMatch 'urn:schemas:httpmail:subject' $v $ci }
         'body'    {
             $b = '"urn:schemas:httpmail:textdescription"'
             if ($v -match '\s') { return "$b ci_phrasematch '$v'" } else { return "$b ci_startswith '$v'" } }
@@ -831,6 +839,7 @@ function Get-OpCondition([string]$key, [string]$val) {
 # item of the folder inside Outlook and blocks it for minutes (216 s on a 64k inbox, even with a date condition).
 # Instead the newest matching mails are read one by one (~0.1 s a mail) until this budget is spent.
 $BodyScanBudgetMs = 15000
+$RecentExactDays = 30
 $ScanWindowDays = @(7, 30, 90, 365, 1095, 0)   # 0: no lower bound
 function Get-ScanClock { [Diagnostics.Stopwatch]::StartNew() }
 
@@ -882,8 +891,15 @@ function Test-IndexedStore($folder) {
 }
 
 # Restrict + newest first; $null when the folder cannot be searched that way (the caller decides what that means).
-function Get-Restricted($folder, [string]$filter) {
-    $items = $folder.Items.Restrict($filter)
+# Date conditions are applied first and the rest on what they leave: Outlook evaluates one combined filter over
+# the whole folder (5.3 s for a 30-day header search on a 64k inbox), the chained one over the date range (0.17 s).
+function Get-Restricted($folder, $conds) {
+    $isDate = { param($c) $c -like '"urn:schemas:httpmail:datereceived"*' }
+    $dates = @($conds | Where-Object { & $isDate $_ })
+    $rest = @($conds | Where-Object { -not (& $isDate $_) })
+    $items = $folder.Items
+    if ($dates.Count) { $items = $items.Restrict('@SQL=(' + ($dates -join ' AND ') + ')') }
+    if ($rest.Count) { $items = $items.Restrict('@SQL=(' + ($rest -join ' AND ') + ')') }
     $items.Sort('[ReceivedTime]', $true)
     return , $items
 }
@@ -919,9 +935,11 @@ function Invoke-SearchMail($a) {
     # to:/cc: with an address: a meeting request has no display-to text and a mail usually shows names only, so
     # the address is looked for in the recipients of each mail (read one by one, like the body without the index).
     $addrOps = @($parsed.ops | Where-Object { $_[0] -in @('to', 'cc') -and $_[1] -match '@' } | ForEach-Object { $_[1] })
+    $plainCi = [System.Collections.Generic.List[string]]::new()  # the same through the index
     foreach ($op in $parsed.ops) {
         if ($op[0] -eq 'body' -or ($op[0] -in @('to', 'cc') -and $op[1] -match '@')) { continue }
         $plain.Add((Get-OpCondition $op[0] $op[1]))
+        $plainCi.Add((Get-OpCondition $op[0] $op[1] $true))
     }
     $hasOps = $plain.Count -gt 0 -or $addrOps.Count -gt 0
     $freeAddr = $free -match '@'   # an address as plain text may be a recipient too
@@ -938,12 +956,14 @@ function Invoke-SearchMail($a) {
     if ($fromDt -and $toDt -and $fromDt -ge $toDt) { throw "date_from must be before date_to" }
     # DASL compares dates in UTC.
     $utc = { param($d) $d.ToUniversalTime().ToString('yyyy-MM-dd HH:mm') }
-    if ($sinceDays) { $plain.Insert(0, "`"urn:schemas:httpmail:datereceived`" >= '$(& $utc (Get-Date).AddDays(-[double]$sinceDays))'") }
-    if ($fromDt) { $plain.Insert(0, "`"urn:schemas:httpmail:datereceived`" >= '$(& $utc $fromDt)'") }
-    if ($toDt) { $plain.Insert(0, "`"urn:schemas:httpmail:datereceived`" < '$(& $utc $toDt)'") }
+    foreach ($list in @($plain, $plainCi)) {
+        if ($sinceDays) { $list.Insert(0, "`"urn:schemas:httpmail:datereceived`" >= '$(& $utc (Get-Date).AddDays(-[double]$sinceDays))'") }
+        if ($fromDt) { $list.Insert(0, "`"urn:schemas:httpmail:datereceived`" >= '$(& $utc $fromDt)'") }
+        if ($toDt) { $list.Insert(0, "`"urn:schemas:httpmail:datereceived`" < '$(& $utc $toDt)'") }
+    }
     if (-not $q -and -not $bodyOps.Count -and -not $hasOps -and -not $fromDt -and -not $toDt) { throw "query has no search terms" }
     $headerCond = if ($q -and $header.Count) { '(' + (($header | ForEach-Object { "`"$_`" LIKE '%$q%'" }) -join ' OR ') + ')' } else { $null }
-    $join = { param($list) if ($list.Count) { '@SQL=(' + ($list -join ' AND ') + ')' } else { $null } }
+    $headerCi = if ($q -and $header.Count) { '(' + (($header | ForEach-Object { Get-TextMatch $_ $q $true }) -join ' OR ') + ')' } else { $null }
 
     $folderArg = [string](Get-Arg $a 'folder' '')
     $recurse = [bool](Get-Arg $a 'include_subfolders' $false)
@@ -980,6 +1000,18 @@ function Invoke-SearchMail($a) {
         while ($item -and $n -lt $limit) { & $add $item $f; $n++; $item = $items.GetNext() }
     }
     $skip = { param($f, $err) $skipped.Add([ordered]@{ folder = Get-FolderPath $f; error = $err }) }
+    # The index lags behind new mail (minutes, hours while it is being built): mail of the last days is always
+    # also searched exactly. A date condition keeps that cheap (0.1 s on a 64k folder).
+    $recentFrom = (Get-Date).AddDays(-$RecentExactDays)
+    $recent = {
+        param($f)
+        if (($toDt -and $toDt -le $recentFrom) -or -not ($headerCond -or $plain.Count)) { return }
+        $conds = [System.Collections.Generic.List[string]]::new($plain)
+        $conds.Add("`"urn:schemas:httpmail:datereceived`" >= '$(& $utc $recentFrom)'")
+        if ($headerCond) { $conds.Add($headerCond) }
+        foreach ($v in $bodyOps) { $conds.Add((Get-TextMatch 'urn:schemas:httpmail:textdescription' $v.Replace("'", "''") $false)) }
+        try { & $take (Get-Restricted $f $conds) $f } catch { }
+    }
     $bodyNeeded = [bool](($searchBody -and $q) -or $bodyOps.Count)
     $recipNeeded = [bool]($addrOps.Count -or $freeAddr)
     $indexOff = $false
@@ -993,23 +1025,31 @@ function Invoke-SearchMail($a) {
                     $conds.Add("(`"urn:schemas:httpmail:displayto`" LIKE '%$e%' OR `"urn:schemas:httpmail:displaycc`" LIKE '%$e%')")
                 }
                 if ($headerCond -and -not $bodyOps.Count -and -not $searchBody) { $conds.Add($headerCond) }
-                if (-not $bodyOps.Count -and -not ($searchBody -and $q)) { & $take (Get-Restricted $f (& $join $conds)) $f }
+                if (-not $bodyOps.Count -and -not ($searchBody -and $q)) { & $take (Get-Restricted $f $conds) $f }
                 if ($bodyNeeded -and -not (Test-IndexedStore $f)) { $indexOff = $true }
                 $scanFolders.Add($f)
                 continue
             }
+            $indexed = (-not $forceScan) -and (Test-IndexedStore $f)
             if (-not $bodyNeeded) {
+                if ($indexed) {
+                    $conds = [System.Collections.Generic.List[string]]::new($plainCi)
+                    if ($headerCi) { $conds.Add($headerCi) }
+                    $ok = $false
+                    try { & $take (Get-Restricted $f $conds) $f; $ok = $true } catch { }
+                    if ($ok) { & $recent $f; continue }
+                }
                 $conds = [System.Collections.Generic.List[string]]::new($plain)
                 if ($headerCond) { $conds.Add($headerCond) }
-                & $take (Get-Restricted $f (& $join $conds)) $f
+                & $take (Get-Restricted $f $conds) $f
                 continue
             }
-            if ((-not $forceScan) -and (Test-IndexedStore $f)) {
-                $conds = [System.Collections.Generic.List[string]]::new($plain)
+            if ($indexed) {
+                $conds = [System.Collections.Generic.List[string]]::new($plainCi)
                 foreach ($v in $bodyOps) { $conds.Add((Get-OpCondition 'body' $v)) }
                 if ($q) {
                     $or = [System.Collections.Generic.List[string]]::new()
-                    if ($headerCond) { $or.Add($headerCond) }
+                    if ($headerCi) { $or.Add($headerCi) }
                     if ($searchBody) {
                         $bodyProp = '"urn:schemas:httpmail:textdescription"'
                         if ($q -match '\s') { $or.Add("$bodyProp ci_phrasematch '$q'") } else { $or.Add("$bodyProp ci_startswith '$q'") }
@@ -1018,7 +1058,8 @@ function Invoke-SearchMail($a) {
                 }
                 # A store that says it is indexed but whose index cannot answer (catalog broken, rebuilding) is scanned.
                 $ok = $false
-                try { & $take (Get-Restricted $f (& $join $conds)) $f; $ok = $true } catch { }
+                try { & $take (Get-Restricted $f $conds) $f; $ok = $true } catch { }
+                if ($ok) { & $recent $f }
                 if ($ok -and -not $freeAddr) { continue }
                 if ($ok) { $scanFolders.Add($f); continue }   # the index has no recipient addresses
             }
@@ -1027,7 +1068,7 @@ function Invoke-SearchMail($a) {
             $scanFolders.Add($f)
             if ($headerCond -and -not $bodyOps.Count) {
                 $conds = [System.Collections.Generic.List[string]]::new($plain); $conds.Add($headerCond)
-                & $take (Get-Restricted $f (& $join $conds)) $f
+                & $take (Get-Restricted $f $conds) $f
             }
         } catch {
             # One unreadable folder (e.g. an unsynced IMAP folder) must not fail the whole search.
@@ -1064,7 +1105,7 @@ function Invoke-SearchMail($a) {
                 if ($lower) { $conds.Add("`"urn:schemas:httpmail:datereceived`" >= '$(& $utc $lower)'") }
                 if ($upper) { $conds.Add("`"urn:schemas:httpmail:datereceived`" < '$(& $utc $upper)'") }
                 try {
-                    if ($conds.Count) { $items = Get-Restricted $f (& $join $conds) }
+                    if ($conds.Count) { $items = Get-Restricted $f $conds }
                     else { $items = $f.Items; $items.Sort('[ReceivedTime]', $true) }
                     $item = $items.GetFirst()
                     while ($item) {
