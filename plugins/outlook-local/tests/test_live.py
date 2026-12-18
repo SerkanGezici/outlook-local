@@ -31,7 +31,7 @@ def cleanup(t, created):
         return
     ids = ";".join(created)
     ps = ("$ns=(New-Object -ComObject Outlook.Application).GetNamespace('MAPI');$n=0;"
-          f"foreach($id in '{ids}'.Split(';')){{$p=$id.Split('|',2);$i=$ns.GetItemFromID($p[0],$p[1]);"
+          f"foreach($id in '{ids}'.Split(';')){{$i=$ns.GetItemFromID(($id -split '[-|]')[0]);"
           "$d=$i.Parent.Store.GetDefaultFolder(3);"
           "if($i.Parent.EntryID -ne $d.EntryID){$i=$i.Move($d)};$i.Delete();$n++};\"deleted $n\"")
     out = pwsh(ps)
@@ -50,11 +50,22 @@ def read_checks(t, c, shell):
         t.check(not errors, f"read_mail {len(ids)} times in a row", "; ".join(errors)[:300])
         errors = [e for _, e in c.call_many([("read_mail", {"id": i, "max_chars": 100}) for i in ids]) if e]
         t.check(not errors, f"read_mail {len(ids)} calls sent at once", "; ".join(errors)[:300])
-        entry, store = (ids[0].split("|", 1) + [""])[:2]
-        for bad in (entry[:-8] + "|" + store, entry + "|" + store[:-8], "00000000|" + store):
+        entry, check = ids[0].split("-")
+        flip = entry[:40] + ("0" if entry[40] != "0" else "1") + entry[41:]
+        for bad in (entry[:-8] + "-" + check, flip + "-" + check, entry + "-" + check[:-1], "00000000-" + check):
             _, err = c.call("read_mail", id=bad)
-            t.check(refused(err, "id not found") and "list_mail" in err, "read_mail with a cut id -> copy hint",
+            t.check(refused(err, "id not found") and "list_mail" in err, "read_mail with a mis-copied id -> copy hint",
                     err or "no error")
+        _, err = c.call("read_mail", id=flip + "-" + check)
+        t.check("copied wrong" in (err or ""), "a mis-copied EntryID is named as copied wrong", err or "no error")
+        # Ids from before 1.4.0 ("<EntryID>|<StoreID>") still open, also with the StoreID mis-copied the way a model
+        # did it (a few characters of the data file's path dropped or added).
+        store = run_library(shell, "[string](Get-Namespace).GetItemFromID($data.e).Parent.StoreID", {"e": entry})
+        for name, old in (("exact", f"{entry}|{store}"), ("dropped", f"{entry}|{store[:200]}{store[204:]}"),
+                          ("added", f"{entry}|{store[:200]}0061{store[200:]}"),
+                          ("letters", f"{entry}|{store[:200]}J{store[200:300]}m{store[300:]}")):
+            _, err = c.call("read_mail", id=old, max_chars=100)
+            t.check(err is None, f"read_mail with an id from before 1.4.0 ({name} StoreID)", err or "")
         _, err = c.call("read_mail", id=f" {ids[0]} ")
         t.check(err is None, "read_mail trims spaces around the id", err or "")
 
@@ -229,6 +240,17 @@ def run(t, shell):
                 # The guard that keeps already-sent meetings out must still let a new one through.
                 never = run_library(shell, "Test-MeetingNeverSent (Get-ItemById $data.id)", {"id": meeting["id"]})
                 t.check(never is True, "a new unsent meeting reads as never sent (PidLidFInvited)", str(never))
+                # The send hook opens a meeting by its event_id and names it (it never sends).
+                payload = json.dumps({"tool_name": "mcp__plugin_outlook-local_outlook__send_meeting_invite",
+                                      "tool_input": {"event_id": meeting["id"], "confirm": True}})
+                out = subprocess.run(launch_command("hook", shell), input=payload, capture_output=True, text=True,
+                                     timeout=60)
+                try:
+                    why = json.loads(out.stdout)["hookSpecificOutput"]["permissionDecisionReason"]
+                except (ValueError, KeyError):
+                    why = out.stdout[-300:] + out.stderr[-300:]
+                t.check("[MCP TEST] meeting" in why and "details unavailable" not in why,
+                        "hook opens a meeting by event_id", why[-300:])
         _, err = c.call("create_event", subject="x", start="tomorrow 3pm")
         t.check(refused(err, "yyyy-MM-ddTHH:mm"), "create_event refuses an unclear date", err or "")
 
@@ -343,9 +365,9 @@ def run(t, shell):
         t.check(err is None and hd, "hook test draft", err or "")
         if hd:
             created.append(hd["id"])
-            eid, sid = hd["id"].split("|", 1)
+            eid = hd["id"].split("-")[0]
             pwsh("$ns=(New-Object -ComObject Outlook.Application).GetNamespace('MAPI');"
-                 f"$m=$ns.GetItemFromID('{eid}','{sid}');"
+                 f"$m=$ns.GetItemFromID('{eid}');"
                  "$r=$m.Recipients.Add('boss@example.invalid <other@example.invalid>');$r.Type=2;[void]$r.Resolve();$m.Save()",
                  shell)
             payload = json.dumps({"tool_name": "mcp__plugin_outlook-local_outlook__send_mail",

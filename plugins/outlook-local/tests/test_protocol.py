@@ -286,82 +286,114 @@ def unit_checks(t, shell):
     t.check(res == {"rpc": True, "disconnected": True, "failed": True, "store_en": True, "store_tr": True,
                     "not_found": False, "plain": False}, "transient COM errors are recognised", json.dumps(res))
 
-    # Get-ItemById: a dead connection or "information store could not be opened" reconnects and asks once more.
+    # Item ids (v1.4.0): "<EntryID>-<6 check characters>". A mis-copied id fails as one; ids from before 1.4.0
+    # ("<EntryID>|<StoreID>", or a bare EntryID) still work and their StoreID part is ignored, mis-copied or not.
     res = run_library(shell, """
-        $st = @{ calls = 0; resets = 0; fail = @() }
+        $item = [pscustomobject]@{ EntryID = '00AB12' }
+        $good = Get-ItemId $item
+        $out = [ordered]@{ id = $good; check = Get-IdCheck '00ab12' }
+        $flipEntry = '00AB13-' + $good.Split('-')[1]
+        $flipCheck = '00AB12-' + $(if ($good.EndsWith('0')) { $good.Substring(0, $good.Length - 1) + '1' } else { $good.Substring(0, $good.Length - 1) + '0' }).Split('-')[1]
+        foreach ($case in @(@('good', $good), @('lower', $good.ToLowerInvariant()), @('spaces', " $good "),
+                            @('flip_entry', $flipEntry), @('flip_check', $flipCheck), @('cut_check', $good.Substring(0, $good.Length - 1)),
+                            @('legacy', '00AB12|00CD'), @('legacy_bad_store', '00AB12|0C0'), @('legacy_cut', '00AB12|'), @('legacy_letters', '00AB12|00CJ0m'),
+                            @('bare', '00AB12'), @('junk', 'hello-world'), @('empty', ''))) {
+            $out[$case[0]] = try { $r = ConvertFrom-ItemId $case[1]; "$($r.entry)/$($r.checked)" } catch { 'ERR ' + $_.Exception.Message }
+        }
+        $out""")
+    import hashlib
+    want_check = hashlib.sha256(b"00AB12").hexdigest()[:6].upper()
+    t.check(res["id"] == f"00AB12-{want_check}" and res["check"] == want_check,
+            "Get-ItemId is EntryID-check, the check is the first 3 bytes of SHA-256 (any case in)", json.dumps(res)[:300])
+    t.check(res["good"] == "00AB12/True" and res["lower"] == "00ab12/True" and res["spaces"] == "00AB12/True",
+            "a well-copied id opens (any case, spaces trimmed)", json.dumps(res)[:400])
+    t.check(all(res[k].startswith("ERR id not found: it was copied wrong") and "list_mail" in res[k]
+                for k in ("flip_entry", "flip_check")),
+            "a mis-copied id (EntryID or check) is named as copied wrong", json.dumps(res)[:600])
+    t.check(res["cut_check"].startswith("ERR id not found") and res["junk"].startswith("ERR id not found: it is not an Outlook id")
+            and res["empty"] == "ERR id is required", "a cut or foreign id is refused", json.dumps(res)[:600])
+    t.check(res["legacy"] == res["legacy_bad_store"] == res["legacy_cut"] == res["legacy_letters"] == res["bare"] == "00AB12/False",
+            "ids from before 1.4.0 still work; their StoreID part is ignored", json.dumps(res)[:600])
+
+    # Get-ItemById: a dead connection or "information store could not be opened" reconnects and asks once more;
+    # a mailbox that stays busy is asked again after 1.5 s and 3 s; any other error is "not found" at once.
+    res = run_library(shell, """
+        $st = @{ calls = 0; resets = 0; fail = @(); waits = @() }
         function Reset-OutlookConnection($why) { $st.resets++ }
+        function Wait-Store([int]$ms) { $st.waits += $ms }
         function Get-Namespace {
             $ns = [pscustomobject]@{}
             $ns | Add-Member ScriptMethod GetItemFromID {
                 $st.calls++
                 if ($st.calls -le $st.fail.Count) { throw $st.fail[$st.calls - 1] }
-                'item:' + $args[0]
+                'item:' + $args[0] + '/' + $args.Count
             }
             $ns
         }
+        $store = 'The information store could not be opened.'
         $out = [ordered]@{}
         foreach ($case in @(
-            @('store_once', @('The information store could not be opened.')),
+            @('store_once', @($store)),
             @('rpc_once', @('The RPC server is unavailable. (Exception from HRESULT: 0x800706BA)')),
-            @('store_twice', @('The information store could not be opened.', 'The information store could not be opened.')),
+            @('store_twice', @($store, $store)),
+            @('store_always', @($store, $store, $store, $store, $store)),
             @('rpc_twice', @('RPC unavailable (0x800706BA)', 'RPC unavailable (0x800706BA)')),
             @('not_found', @('Could not open the item.')))) {
-            $st.calls = 0; $st.resets = 0; $st.fail = $case[1]
-            $r = try { Get-ItemById '00AB|00CD' } catch { 'ERR ' + $_.Exception.Message }
-            $out[$case[0]] = [ordered]@{ result = $r; calls = $st.calls; resets = $st.resets }
+            $st.calls = 0; $st.resets = 0; $st.waits = @(); $st.fail = $case[1]
+            $r = try { Get-ItemById ('00AB-' + (Get-IdCheck '00AB')) } catch { 'ERR ' + $_.Exception.Message }
+            $out[$case[0]] = [ordered]@{ result = $r; calls = $st.calls; resets = $st.resets; waits = @($st.waits) }
         }
         $out""")
-    t.check(res["store_once"] == {"result": "item:00AB", "calls": 2, "resets": 1}
-            and res["rpc_once"] == {"result": "item:00AB", "calls": 2, "resets": 1},
-            "Get-ItemById reconnects once and succeeds", json.dumps(res)[:500])
-    t.check(res["store_twice"]["calls"] == 2 and res["store_twice"]["result"].startswith("ERR id not found")
-            and res["rpc_twice"]["calls"] == 2 and "0x800706BA" in res["rpc_twice"]["result"]
+    t.check(res["store_once"] == {"result": "item:00AB/1", "calls": 2, "resets": 1, "waits": []}
+            and res["rpc_once"] == {"result": "item:00AB/1", "calls": 2, "resets": 1, "waits": []},
+            "Get-ItemById reconnects once and succeeds, by EntryID alone", json.dumps(res)[:500])
+    t.check(res["store_twice"] == {"result": "item:00AB/1", "calls": 3, "resets": 1, "waits": [1500]},
+            "Get-ItemById asks again after a wait while the mailbox is busy", json.dumps(res)[:600])
+    t.check(res["store_always"]["result"].startswith("ERR Outlook could not open this item right now")
+            and "The id is intact" in res["store_always"]["result"] and "id not found" not in res["store_always"]["result"]
+            and res["store_always"]["calls"] == 4 and res["store_always"]["waits"] == [1500, 3000],
+            "a busy mailbox is not called a wrong id; two waits (1.5 s, 3 s) at most", json.dumps(res)[:700])
+    t.check(res["rpc_twice"]["calls"] == 2 and "0x800706BA" in res["rpc_twice"]["result"]
             and "id not found" not in res["rpc_twice"]["result"]
-            and res["not_found"]["calls"] == 1 and res["not_found"]["resets"] == 0
-            and res["not_found"]["result"].startswith("ERR id not found"),
-            "Get-ItemById tries at most twice; a dead connection is not called a wrong id", json.dumps(res)[:600])
+            and res["not_found"] == {"result": res["not_found"]["result"], "calls": 1, "resets": 0, "waits": []}
+            and res["not_found"]["result"].startswith("ERR id not found (Outlook: ")
+            and "Could not open the item." in res["not_found"]["result"] and "no open mailbox has this item" in res["not_found"]["result"],
+            "a dead connection is not called a wrong id; a missing item is named at once", json.dumps(res)[:600])
 
-    # Get-ItemById, id of an open mailbox: a store error is the store's, not a cut id. It asks through that store,
-    # waits and asks again, and when it still fails says the id is valid instead of "id not found".
+    # Get-ItemById falls back to the namespace with each open mailbox's StoreID (Outlook's Store has no
+    # GetItemFromID) when the EntryID-only lookup keeps answering with a store error.
     res = run_library(shell, """
-        $st = @{ ns = 0; store = 0; resets = 0; waits = @(); nsFail = 99; storeFail = 99 }
+        $st = @{ one = 0; two = 0; resets = 0; waits = @(); oneFail = 99; twoFail = 99 }
         function Reset-OutlookConnection($why) { $st.resets++ }
         function Wait-Store([int]$ms) { $st.waits += $ms }
-        $store = [pscustomobject]@{ StoreID = '00CD' }
-        $store | Add-Member ScriptMethod GetItemFromID {
-            $st.store++
-            if ($st.store -le $st.storeFail) { throw 'The information store could not be opened.' }
-            'store:' + $args[0]
-        }
         function Get-Namespace {
-            $ns = [pscustomobject]@{ Stores = @($store) }
+            $ns = [pscustomobject]@{ Stores = @([pscustomobject]@{ StoreID = '00EF' }, [pscustomobject]@{ StoreID = '00CD' }) }
             $ns | Add-Member ScriptMethod GetItemFromID {
-                $st.ns++
-                if ($st.ns -le $st.nsFail) { throw 'The information store could not be opened.' }
+                if ($args.Count -eq 2) {
+                    $st.two++
+                    if ($args[1] -ne '00CD' -or $st.two -le $st.twoFail) { throw 'The information store could not be opened.' }
+                    return 'store:' + $args[0] + '@' + $args[1]
+                }
+                $st.one++
+                if ($st.one -le $st.oneFail) { throw 'The information store could not be opened.' }
                 'item:' + $args[0]
             }
             $ns
         }
         $out = [ordered]@{}
-        foreach ($case in @(@('via_store', 99, 0), @('later', 2, 99), @('busy', 99, 99), @('other_store', 99, 99))) {
-            $st.ns = 0; $st.store = 0; $st.resets = 0; $st.waits = @(); $st.nsFail = $case[1]; $st.storeFail = $case[2]
-            $id = if ($case[0] -eq 'other_store') { '00AB|00EF' } else { '00AB|00CD' }
+        foreach ($case in @(@('via_store', 99, 0), @('legacy_busy', 99, 99))) {
+            $st.one = 0; $st.two = 0; $st.resets = 0; $st.waits = @(); $st.oneFail = $case[1]; $st.twoFail = $case[2]
+            $id = if ($case[0] -eq 'legacy_busy') { '00AB|00CD' } else { '00AB-' + (Get-IdCheck '00AB') }
             $r = try { Get-ItemById $id } catch { 'ERR ' + $_.Exception.Message }
-            $out[$case[0]] = [ordered]@{ result = $r; ns = $st.ns; store = $st.store; resets = $st.resets; waits = @($st.waits) }
+            $out[$case[0]] = [ordered]@{ result = $r; one = $st.one; two = $st.two; resets = $st.resets; waits = @($st.waits) }
         }
         $out""")
-    t.check(res["via_store"]["result"] == "store:00AB" and res["via_store"]["ns"] == 2 and res["via_store"]["resets"] == 1,
-            "Get-ItemById opens the mail through its open mailbox when the namespace lookup keeps failing", json.dumps(res)[:600])
-    t.check(res["later"]["result"] == "item:00AB" and res["later"]["ns"] == 3 and res["later"]["waits"] == [1500],
-            "Get-ItemById asks again after a wait while the store is busy", json.dumps(res)[:600])
-    t.check(res["busy"]["result"].startswith("ERR Outlook could not open this mail right now")
-            and "do not search for the mail or its content elsewhere" in res["busy"]["result"]
-            and "id not found" not in res["busy"]["result"]
-            and res["busy"]["ns"] == 4 and res["busy"]["waits"] == [1500, 3000],
-            "a busy store of an open mailbox is not called a wrong id; two waits (1.5 s, 3 s) at most", json.dumps(res)[:700])
-    t.check(res["other_store"]["result"].startswith("ERR id not found") and res["other_store"]["ns"] == 2
-            and res["other_store"]["waits"] == [],
-            "an id whose store is not open still reads as a wrong or cut id, without waiting", json.dumps(res)[:600])
+    t.check(res["via_store"]["result"] == "store:00AB@00CD" and res["via_store"]["one"] == 2 and res["via_store"]["resets"] == 1,
+            "Get-ItemById opens the item with an open mailbox's StoreID when the EntryID-only lookup keeps failing",
+            json.dumps(res)[:600])
+    t.check(res["legacy_busy"]["result"].startswith("ERR Outlook could not open this item right now")
+            and "intact" not in res["legacy_busy"]["result"] and res["legacy_busy"]["one"] == 4,
+            "an old id without check characters is not claimed intact", json.dumps(res)[:600])
 
     # Invoke-Tool: a read tool is repeated once after a dead connection; a write tool only if it changed nothing.
     with tempfile.TemporaryDirectory() as tmp:
@@ -414,8 +446,8 @@ def unit_checks(t, shell):
     # Get-ItemById: a text that is no Outlook id is refused with a hint, before Outlook is asked.
     res = run_library(shell, """
         @(foreach ($id in $data) { try { Get-ItemById $id; 'no error' } catch { $_.Exception.Message } })""",
-                      ["subject line", "00AB|xyz", "00AB 00CD"])
-    t.check(len(res) == 3 and all(r.startswith("id not found: it is not an Outlook id.") and "list_mail" in r for r in res),
+                      ["subject line", "xyz|00AB", "|00CD", "00AB 00CD", "00AB-12345G"])
+    t.check(len(res) == 5 and all(r.startswith("id not found: it is not an Outlook id.") and "list_mail" in r for r in res),
             "Get-ItemById refuses a non-id with a copy hint", json.dumps(res)[:400])
 
     # Get-Config: anything unexpected means read-only.
@@ -481,6 +513,13 @@ def hook_checks(t, shell):
         out, decision, _ = run_hook(payload)
         t.check(out.returncode == 0 and decision.get("permissionDecision") == "ask" and out.stdout.isascii(),
                 f"hook asks for {tool}", out.stdout[-300:] + out.stderr[-300:])
+    # A mis-copied id: the hook still asks, and says why it cannot show the details (no 11 s wait).
+    payload = json.dumps({"tool_name": "mcp__plugin_outlook-local_outlook__send_mail",
+                          "tool_input": {"confirm": True, "draft_id": "00AB12-000000"}})
+    out, decision, took = run_hook(payload)
+    why = decision.get("permissionDecisionReason", "")
+    t.check(decision.get("permissionDecision") == "ask" and ("copied wrong" in why or "Outlook is not running" in why)
+            and took < 8, f"hook names a mis-copied id and still asks ({took:.1f} s)", why[-300:] + out.stderr[-300:])
     out, decision, _ = run_hook("not json")
     t.check(decision.get("permissionDecision") == "ask", "hook asks on garbage input", out.stdout[-200:])
     payload = json.dumps({"tool_name": "mcp__plugin_outlook-local_outlook__send_mail",
@@ -552,6 +591,14 @@ def static_checks(t, manifest):
     t.check(gen.returncode == 0, ".mcp.json and hooks.json match tools/gen-launch.py", gen.stdout + gen.stderr)
     t.check(manifest.get("engines", {}).get("claude-code", "").startswith(">="),
             "plugin.json states the minimum Claude Code version (hook exec form)")
+    # The hook reads the same ids as the server: one Get-IdCheck, two copies (the hook runs on its own).
+    def id_check_body(path):
+        text = (ROOT / path).read_text(encoding="ascii")
+        m = re.search(r"function Get-IdCheck\(\[string\]\$entry\) \{\n(.*?)\n\s*\}\n", text, re.S)
+        return [line.strip() for line in m.group(1).splitlines()] if m else None
+    server_body, hook_body = id_check_body("server/outlook-mcp.ps1"), id_check_body("hooks/confirm-send.ps1")
+    t.check(server_body is not None and server_body == hook_body, "hook and server compute the same id check",
+            json.dumps([server_body, hook_body])[:400])
     market = json.loads((ROOT.parent.parent / ".claude-plugin" / "marketplace.json").read_text(encoding="utf-8"))
     t.check(market["plugins"][0]["version"] == manifest["version"], "marketplace version matches plugin.json")
     mcpb = ROOT.parent.parent / "mcpb" / "manifest.json"

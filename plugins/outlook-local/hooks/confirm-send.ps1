@@ -21,21 +21,30 @@ $lookup = {
         return 'Outlook is not running'
     }
     $ns = (New-Object -ComObject Outlook.Application).GetNamespace('MAPI')
-    # A draft saved a moment ago: its mailbox can answer "The information store could not be opened" for several
-    # seconds (seen 7 s and more right after create_draft, R-10). Ask through the id's store when it is one of the
-    # open mailboxes, and ask again every 1.5 s until the lookup limit.
+    # Same as Get-IdCheck in server/outlook-mcp.ps1 (test_protocol compares them): "<EntryID>-<check>" ids.
+    function Get-IdCheck([string]$entry) {
+        $sha = [Security.Cryptography.SHA256]::Create()
+        try { $h = $sha.ComputeHash([Text.Encoding]::ASCII.GetBytes($entry.ToUpperInvariant())) } finally { $sha.Dispose() }
+        return ($h[0].ToString('X2') + $h[1].ToString('X2') + $h[2].ToString('X2'))
+    }
+    # The EntryID is all Outlook needs; the StoreID part of an id from before 1.4.0 is ignored (a model often
+    # mis-copied it, and that alone gave "The information store could not be opened"). A draft saved a moment
+    # ago may still be busy (R-10): ask the namespace, then with each open mailbox's StoreID, again every 1.5 s
+    # until the lookup limit.
     function Get-OlItem([string]$id) {
-        $p = $id.Split('|', 2)
+        $id = $id.Trim()
+        if ($id -match '^([0-9A-Fa-f]+)-([0-9A-Fa-f]{6})$') {
+            $entry = $Matches[1]
+            if ((Get-IdCheck $entry) -ne $Matches[2].ToUpperInvariant()) { throw 'the id was copied wrong (its check characters do not match)' }
+        } elseif ($id -match '^([0-9A-Fa-f]+)(\|.*)?$') {
+            $entry = $Matches[1]
+        } else { throw 'not an Outlook id' }
         $last = $null
         for ($try = 1; $try -le 8; $try++) {
-            try {
-                if ($p.Count -eq 2) { return $ns.GetItemFromID($p[0], $p[1]) }
-                return $ns.GetItemFromID($p[0])
-            } catch { $last = $_ }
-            if ($p.Count -ne 2) { break }
-            $store = $null
-            foreach ($s in $ns.Stores) { if ([string]$s.StoreID -ieq $p[1]) { $store = $s; break } }
-            if ($store) { try { return $store.GetItemFromID($p[0]) } catch { $last = $_ } }
+            try { return $ns.GetItemFromID($entry) } catch { $last = $_ }
+            foreach ($s in $ns.Stores) { try { $i = $ns.GetItemFromID($entry, [string]$s.StoreID); if ($i) { return $i } } catch { } }
+            # Only a busy mailbox is worth waiting for; "not found" and other errors will not change.
+            if ($last.Exception.Message -notmatch 'information store could not be opened|Bilgi deposu a\u00e7\u0131lamad\u0131') { break }
             if ($try -lt 8) { Start-Sleep -Milliseconds 1500 }
         }
         throw $last
