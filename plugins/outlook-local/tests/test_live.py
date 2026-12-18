@@ -10,6 +10,7 @@ untouched. Needs classic Outlook running. Run: python tests/test_live.py   (Wind
 import datetime
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -161,13 +162,26 @@ def run(t, shell):
 
         # strip_quoted on a sent reply: those carry the quoted thread below a reply header.
         replies = [m for m in (sent or {}).get("mails", []) if (m["subject"] or "").upper().startswith(REPLY_PREFIXES)]
-        if replies:
-            full, _ = c.call("read_mail", id=replies[0]["id"], max_chars=500000)
-            short, err = c.call("read_mail", id=replies[0]["id"], max_chars=500000, strip_quoted=True)
+        # A subject that starts with RE: is not always a reply: a new mail can be given such a subject and carry no
+        # quoted thread. Take the newest one whose body has a reply header; if it is not stripped, that is a failure.
+        header_rx = re.compile(r"^\s*(From|Kimden|G\u00f6nderen|Von|Sent|-+ ?Original Message ?-+)\s*:?|wrote:\s*$|yazd\u0131:\s*$",
+                               re.I | re.M)
+        quoted = None
+        for m in replies[:10]:
+            full, _ = c.call("read_mail", id=m["id"], max_chars=500000)
+            if full and header_rx.search(full["body"] or ""):
+                quoted = (m, full)
+                break
+        if quoted:
+            m, full = quoted
+            short, err = c.call("read_mail", id=m["id"], max_chars=500000, strip_quoted=True)
             ok = (err is None and full and short and short["quoted_chars_removed"] > 0
                   and len(short["body"]) < len(full["body"]) and short["body"].strip())
             t.check(ok, f"read_mail strip_quoted ({full and len(full['body'])} -> {short and len(short['body'])} chars)",
                     err or (short and short["body"][-300:]) or "")
+        elif replies:
+            t.skip("read_mail strip_quoted", f"none of the last {min(len(replies), 10)} RE: mails has a reply header")
+        if replies:
             thread, err = c.call("get_thread", id=replies[0]["id"])
             t.check(err is None and thread["count"] >= 1, f"get_thread on a reply ({thread and thread['count']} mails)",
                     err or "")

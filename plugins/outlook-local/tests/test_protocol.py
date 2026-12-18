@@ -232,6 +232,57 @@ def protocol_checks(t, shell, manifest):
             (settings / "config.json").unlink()
 
 
+# A fake folder for search_mail: content-indexer restrictions fail unless the store is indexed (R-13).
+SEARCH_MOCK = r"""
+    $st = @{ filters = @(); indexed = $false; ciBroken = $false }
+    function New-Coll($list) {
+        $c = [pscustomobject]@{ list = @($list); pos = 0 }
+        $c | Add-Member ScriptMethod Sort { }
+        $c | Add-Member ScriptMethod GetFirst { $this.pos = 0; if ($this.list.Count) { $this.list[0] } else { $null } }
+        $c | Add-Member ScriptMethod GetNext { $this.pos++; if ($this.pos -lt $this.list.Count) { $this.list[$this.pos] } else { $null } }
+        $c | Add-Member ScriptMethod Restrict {
+            param($f)
+            $st.filters += $f
+            if ($f -match "ci_(startswith|phrasematch) '([^']*)'") {
+                if (-not $st.indexed -or $st.ciBroken) { throw 'Restriction cannot use content indexer keywords. Instant search is not enabled for this store.' }
+                $w = $Matches[2]; return New-Coll @($this.list | Where-Object { $_.Subject -like "*$w*" -or $_.Body -like "*$w*" })
+            }
+            if ($f -match "subject`" LIKE '%([^%]*)%'") { $w = $Matches[1]; return New-Coll @($this.list | Where-Object { $_.Subject -like "*$w*" }) }
+            return New-Coll $this.list
+        }
+        $c
+    }
+    $mails = @(
+        [pscustomobject]@{ EntryID = 'A'; Subject = 'alpha offer'; Body = 'x'; SenderName = 's'; SenderEmailAddress = 's@x'; To = 't' },
+        [pscustomobject]@{ EntryID = 'B'; Subject = 'other'; Body = 'the ALPHA plan'; SenderName = 's'; SenderEmailAddress = 's@x'; To = 't' },
+        [pscustomobject]@{ EntryID = 'C'; Subject = 'none'; Body = 'nothing'; SenderName = 's'; SenderEmailAddress = 's@x'; To = 't' })
+    $folder = [pscustomobject]@{ Items = (New-Coll $mails); Store = [pscustomobject]@{ IsInstantSearchEnabled = $false } }
+    function Resolve-Folder($p) { $folder }
+    function Assert-MailFolder($f) { }
+    function Get-SearchFolders($root, $recurse) { , @($folder) }
+    function Get-FolderPath($f) { 'Store/Inbox' }
+    function Get-MailSummary($i) { [ordered]@{ id = $i.EntryID; received = '2026-12-18 10:00' } }
+    $out = [ordered]@{}
+    foreach ($case in @(
+        @('off', $false, $false, @{ query = 'alpha' }, 20000),
+        @('on', $true, $false, @{ query = 'alpha' }, 20000),
+        @('broken', $true, $true, @{ query = 'alpha' }, 20000),
+        @('budget', $false, $false, @{ query = 'alpha' }, 0),
+        @('bodyop', $false, $false, @{ query = 'body:plan' }, 20000),
+        @('subject_only', $false, $false, @{ query = 'alpha'; fields = 'subject' }, 20000),
+        @('range', $false, $false, @{ query = ''; date_from = '2026-12-01'; date_to = '2026-12-10' }, 20000),
+        @('bad_range', $false, $false, @{ query = 'x'; date_from = '2026-12-10'; date_to = '2026-12-01' }, 20000),
+        @('empty', $false, $false, @{ query = '' }, 20000))) {
+        $st.filters = @(); $st.indexed = $case[1]; $st.ciBroken = $case[2]; $folder.Store.IsInstantSearchEnabled = $case[1]
+        $BodyScanBudgetMs = $case[4]
+        $r = try { Invoke-SearchMail $case[3] } catch { 'ERR ' + $_.Exception.Message }
+        $out[$case[0]] = if ($r -is [string]) { $r } else {
+            [ordered]@{ ids = @($r.mails | ForEach-Object { $_.id } | Sort-Object); skipped = $r.skipped_folders.Count
+                        body = $r.body_search; note = $r.note; filters = @($st.filters) } }
+    }
+    $out"""
+
+
 def unit_checks(t, shell):
     # Remove-QuotedText edge cases (found in review).
     res = run_library(shell, "foreach ($c in $data) { , (Remove-QuotedText $c.body $c.subject) }",
@@ -394,6 +445,30 @@ def unit_checks(t, shell):
     t.check(res["legacy_busy"]["result"].startswith("ERR Outlook could not open this item right now")
             and "intact" not in res["legacy_busy"]["result"] and res["legacy_busy"]["one"] == 4,
             "an old id without check characters is not claimed intact", json.dumps(res)[:600])
+
+    # search_mail without a usable Windows Search index (R-13): the folder is never skipped. Headers are searched in
+    # every mail, the body of the newest mails is read within a time budget, and the result says what was covered.
+    res = run_library(shell, SEARCH_MOCK)
+    t.check(res["off"]["ids"] == ["A", "B"] and res["off"]["skipped"] == 0
+            and res["off"]["body"] == {"index": "off", "mails_scanned": 3, "complete": True}
+            and "all 3 mails were searched" in res["off"]["note"],
+            "search_mail without the index finds header and body matches and says all mails were read", json.dumps(res["off"])[:500])
+    t.check(res["on"]["ids"] == ["A", "B"] and res["on"]["body"] is None and res["on"]["skipped"] == 0,
+            "search_mail with the index uses it (no scan)", json.dumps(res["on"])[:500])
+    t.check(res["broken"]["ids"] == ["A", "B"] and res["broken"]["skipped"] == 0 and res["broken"]["body"]["index"] == "off",
+            "search_mail falls back to the scan when the index cannot answer", json.dumps(res["broken"])[:500])
+    t.check(res["budget"]["ids"] == ["A"] and res["budget"]["body"] == {"index": "off", "mails_scanned": 0, "complete": False}
+            and "only in the newest 0 mails" in res["budget"]["note"] and "incomplete" in res["budget"]["note"],
+            "a spent scan budget keeps the header matches and says the body search is incomplete", json.dumps(res["budget"])[:500])
+    t.check(res["bodyop"]["ids"] == ["B"], "body: term is matched by the scan without the index", json.dumps(res["bodyop"])[:400])
+    t.check(res["subject_only"]["ids"] == ["A"] and res["subject_only"]["body"] is None,
+            "a header-only search needs no index and no scan", json.dumps(res["subject_only"])[:400])
+    rng = res["range"]
+    t.check(isinstance(rng, dict) and rng["ids"] == ["A", "B", "C"]
+            and any(">= '2026-1" in f and "< '2026-12-1" in f for f in rng["filters"]),
+            "date_from/date_to alone list the mails of that range (date_to includes its day)", json.dumps(rng)[:500])
+    t.check(res["bad_range"] == "ERR date_from must be before date_to" and res["empty"] == "ERR query is required",
+            "a reversed range or no terms is refused", json.dumps([res["bad_range"], res["empty"]]))
 
     # Invoke-Tool: a read tool is repeated once after a dead connection; a write tool only if it changed nothing.
     with tempfile.TemporaryDirectory() as tmp:

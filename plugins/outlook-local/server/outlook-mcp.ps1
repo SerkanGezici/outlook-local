@@ -28,7 +28,7 @@ $ProgressPreference = 'SilentlyContinue'
 $WarningPreference = 'SilentlyContinue'
 $InformationPreference = 'SilentlyContinue'
 
-$ServerVersion = '1.4.0'
+$ServerVersion = '1.4.1'
 $IsPS7 = $PSVersionTable.PSVersion.Major -ge 7
 if (-not $IsPS7) { Add-Type -AssemblyName System.Web.Extensions }
 $JsonHasDateKind = $IsPS7 -and (Get-Command ConvertFrom-Json).Parameters.ContainsKey('DateKind')
@@ -774,16 +774,35 @@ function Get-OpCondition([string]$key, [string]$val) {
     }
 }
 
+# Body search without the Windows Search index: Outlook's own body restriction ("textdescription" LIKE) scans every
+# item of the folder inside Outlook and blocks it for minutes (216 s on a 64k inbox, even with a date condition).
+# Instead the newest matching mails are read one by one (~0.1 s a mail) until this budget is spent.
+$BodyScanBudgetMs = 20000
+function Get-ScanClock { [Diagnostics.Stopwatch]::StartNew() }
+
+function Test-IndexedStore($folder) {
+    try { return [bool](Get-Prop (Get-Prop $folder 'Store') 'IsInstantSearchEnabled') } catch { return $false }
+}
+
+# Restrict + newest first; $null when the folder cannot be searched that way (the caller decides what that means).
+function Get-Restricted($folder, [string]$filter) {
+    $items = $folder.Items.Restrict($filter)
+    $items.Sort('[ReceivedTime]', $true)
+    return , $items
+}
+
 function Invoke-SearchMail($a) {
     $query = [string](Get-Arg $a 'query' '')
-    if (-not $query.Trim()) { throw "query is required" }
+    if (-not $query.Trim() -and -not (Get-Arg $a 'date_from') -and -not (Get-Arg $a 'date_to')) { throw "query is required" }
     $limit = [Math]::Min([int](Get-Arg $a 'limit' 20), 200)
     $fieldSet = [string](Get-Arg $a 'fields' 'all')
+    $forceScan = [bool](Get-Arg $a 'body_substring' $false)
     $parsed = Split-SearchQuery $query
-    $q = $parsed.free.Replace("'", "''")
+    $free = $parsed.free
+    $q = $free.Replace("'", "''")
 
-    # Header fields: substring LIKE (fast enough). Body: the Windows Search index (word prefix for one
-    # word, phrase for several). Substring LIKE on the body scans every item: minutes on a 60k folder.
+    # Header fields: substring LIKE (5 s on a 64k folder). Body: the Windows Search index when the mailbox has it
+    # (word prefix for one word, phrase for several); otherwise a bounded scan of the newest mails (above).
     $header = switch ($fieldSet) {
         'subject' { @('urn:schemas:httpmail:subject') }
         'from'    { @('urn:schemas:httpmail:fromname', 'urn:schemas:httpmail:fromemail') }
@@ -791,28 +810,36 @@ function Invoke-SearchMail($a) {
         default   { @('urn:schemas:httpmail:subject', 'urn:schemas:httpmail:fromname',
                       'urn:schemas:httpmail:fromemail', 'urn:schemas:httpmail:displayto') }
     }
-    $parts = [System.Collections.Generic.List[string]]::new()
-    foreach ($op in $parsed.ops) { $parts.Add((Get-OpCondition $op[0] $op[1])) }
-    if ($q) {
-        $conds = [System.Collections.Generic.List[string]]::new()
-        foreach ($p in $header) { $conds.Add("`"$p`" LIKE '%$q%'") }
-        if ($fieldSet -in @('all', 'body')) {
-            $bodyProp = '"urn:schemas:httpmail:textdescription"'
-            if (Get-Arg $a 'body_substring' $false) { $conds.Add("$bodyProp LIKE '%$q%'") }
-            elseif ($q -match '\s') { $conds.Add("$bodyProp ci_phrasematch '$q'") }
-            else { $conds.Add("$bodyProp ci_startswith '$q'") }
-        }
-        if ($conds.Count) { $parts.Add('(' + ($conds -join ' OR ') + ')') }
+    $headerProps = switch ($fieldSet) {  # the same header fields as item properties, for the body scan
+        'subject' { @('Subject') }
+        'from'    { @('SenderName', 'SenderEmailAddress') }
+        'body'    { @() }
+        default   { @('Subject', 'SenderName', 'SenderEmailAddress', 'To') }
     }
-    if (-not $parts.Count) { throw "query has no search terms" }
-    $filter = '(' + ($parts -join ' AND ') + ')'
+    $searchBody = $fieldSet -in @('all', 'body')
+    $bodyOps = @($parsed.ops | Where-Object { $_[0] -eq 'body' } | ForEach-Object { $_[1] })
+    $plain = [System.Collections.Generic.List[string]]::new()  # conditions every mode shares (no index needed)
+    foreach ($op in $parsed.ops) { if ($op[0] -ne 'body') { $plain.Add((Get-OpCondition $op[0] $op[1])) } }
+    $hasOps = $plain.Count -gt 0
+    # Received date: since_days, or a local date range (date_to as a bare date includes that whole day). Date and
+    # read conditions need no index: Outlook answers them in about 0.1 s on a 64k folder.
     $sinceDays = Get-Arg $a 'since_days'
-    if ($sinceDays) {
-        # DASL compares dates in UTC.
-        $since = (Get-Date).ToUniversalTime().AddDays(-[double]$sinceDays).ToString('yyyy-MM-dd HH:mm')
-        $filter = "`"urn:schemas:httpmail:datereceived`" >= '$since' AND $filter"
+    $dateFrom = Get-Arg $a 'date_from'; $dateTo = Get-Arg $a 'date_to'
+    $fromDt = if ($dateFrom) { ConvertTo-LocalDate $dateFrom 'date_from' } else { $null }
+    $toDt = $null
+    if ($dateTo) {
+        $toDt = ConvertTo-LocalDate $dateTo 'date_to'
+        if (([string]$dateTo).Trim().Length -eq 10) { $toDt = $toDt.AddDays(1) }
     }
-    $filter = '@SQL=' + $filter
+    if ($fromDt -and $toDt -and $fromDt -ge $toDt) { throw "date_from must be before date_to" }
+    # DASL compares dates in UTC.
+    $utc = { param($d) $d.ToUniversalTime().ToString('yyyy-MM-dd HH:mm') }
+    if ($sinceDays) { $plain.Insert(0, "`"urn:schemas:httpmail:datereceived`" >= '$(& $utc (Get-Date).AddDays(-[double]$sinceDays))'") }
+    if ($fromDt) { $plain.Insert(0, "`"urn:schemas:httpmail:datereceived`" >= '$(& $utc $fromDt)'") }
+    if ($toDt) { $plain.Insert(0, "`"urn:schemas:httpmail:datereceived`" < '$(& $utc $toDt)'") }
+    if (-not $q -and -not $bodyOps.Count -and -not $hasOps -and -not $fromDt -and -not $toDt) { throw "query has no search terms" }
+    $headerCond = if ($q -and $header.Count) { '(' + (($header | ForEach-Object { "`"$_`" LIKE '%$q%'" }) -join ' OR ') + ')' } else { $null }
+    $join = { param($list) if ($list.Count) { '@SQL=(' + ($list -join ' AND ') + ')' } else { $null } }
 
     $root = Resolve-Folder (Get-Arg $a 'folder')
     $recurse = [bool](Get-Arg $a 'include_subfolders' $false)
@@ -820,18 +847,72 @@ function Invoke-SearchMail($a) {
     $folders = Get-SearchFolders $root $recurse
 
     $hits = [System.Collections.Generic.List[object]]::new()
+    $seen = @{}
     $skipped = [System.Collections.Generic.List[object]]::new()
+    $scan = [ordered]@{ folders = 0; scanned = 0; complete = $true }
+    $clock = Get-ScanClock
+    $add = {
+        param($item, $f)
+        $eid = [string](Get-Prop $item 'EntryID')
+        if ($seen.ContainsKey($eid)) { return }
+        $seen[$eid] = $true
+        $s = Get-MailSummary $item
+        $s['folder'] = Get-FolderPath $f
+        $hits.Add($s)
+    }
     foreach ($f in $folders) {
+        $indexed = (-not $forceScan) -and (Test-IndexedStore $f)
+        $bodyNeeded = ($searchBody -and $q) -or $bodyOps.Count
         try {
-            $items = $f.Items.Restrict($filter)
-            $items.Sort('[ReceivedTime]', $true)
-            $n = 0
+            if ($indexed -or -not $bodyNeeded) {
+                $conds = [System.Collections.Generic.List[string]]::new($plain)
+                foreach ($v in $bodyOps) { $conds.Add((Get-OpCondition 'body' $v)) }
+                if ($q) {
+                    $or = [System.Collections.Generic.List[string]]::new()
+                    if ($headerCond) { $or.Add($headerCond) }
+                    if ($searchBody) {
+                        $bodyProp = '"urn:schemas:httpmail:textdescription"'
+                        if ($q -match '\s') { $or.Add("$bodyProp ci_phrasematch '$q'") } else { $or.Add("$bodyProp ci_startswith '$q'") }
+                    }
+                    if ($or.Count) { $conds.Add('(' + ($or -join ' OR ') + ')') }
+                }
+                try {
+                    $items = Get-Restricted $f (& $join $conds)
+                    $n = 0; $item = $items.GetFirst()
+                    while ($item -and $n -lt $limit) { & $add $item $f; $n++; $item = $items.GetNext() }
+                    continue
+                } catch {
+                    # The store says it is indexed but the index cannot answer (catalog broken, rebuilding): scan.
+                    if (-not $indexed -or -not $bodyNeeded) { throw }
+                }
+            }
+            # No index for this mailbox: headers in every mail, then the body of the newest mails within the budget.
+            $scan.folders++
+            if ($headerCond -and -not $bodyOps.Count) {
+                $conds = [System.Collections.Generic.List[string]]::new($plain); $conds.Add($headerCond)
+                $items = Get-Restricted $f (& $join $conds)
+                $n = 0; $item = $items.GetFirst()
+                while ($item -and $n -lt $limit) { & $add $item $f; $n++; $item = $items.GetNext() }
+            }
+            if ($plain.Count) { $items = Get-Restricted $f (& $join $plain) }
+            else { $items = $f.Items; $items.Sort('[ReceivedTime]', $true) }
             $item = $items.GetFirst()
-            while ($item -and $n -lt $limit) {
-                $s = Get-MailSummary $item
-                $s['folder'] = Get-FolderPath $f
-                $hits.Add($s)
-                $n++
+            while ($item) {
+                if ($clock.ElapsedMilliseconds -ge $BodyScanBudgetMs) { $scan.complete = $false; break }
+                $scan.scanned++
+                $body = [string](Get-Prop $item 'Body')
+                $hit = $true
+                foreach ($nd in $bodyOps) { if ($body.IndexOf($nd, [StringComparison]::OrdinalIgnoreCase) -lt 0) { $hit = $false; break } }
+                if ($hit -and $q) {
+                    # Without body: terms the header matches were found by the restriction above; with them the free
+                    # text may sit in a header field or in the body, so both are checked here.
+                    $hay = if ($searchBody) { $body } else { '' }
+                    if ($bodyOps.Count -and $headerProps.Count) {
+                        $hay = ((@($headerProps | ForEach-Object { [string](Get-Prop $item $_) }) -join ' ') + ' ' + $hay)
+                    }
+                    $hit = $hay.IndexOf($free, [StringComparison]::OrdinalIgnoreCase) -ge 0
+                }
+                if ($hit) { & $add $item $f }
                 $item = $items.GetNext()
             }
         } catch {
@@ -843,6 +924,19 @@ function Invoke-SearchMail($a) {
     $result = [ordered]@{
         query = $query; searched_folders = $folders.Count; skipped_folders = $skipped
         count = $sorted.Count; mails = $sorted
+    }
+    if ($scan.folders) {
+        $result['body_search'] = [ordered]@{ index = 'off'; mails_scanned = $scan.scanned; complete = $scan.complete }
+        $what = if ($sinceDays -or $fromDt -or $toDt) { 'mails of the date range' } else { 'mails' }
+        $result['note'] = if ($scan.complete) {
+            "The Windows Search index is off for this mailbox, so the body was read mail by mail: all $($scan.scanned) $what were searched."
+        } else {
+            "The Windows Search index is off for this mailbox. Subject, sender and recipients were searched in all mails, " +
+            "but the body only in the newest $($scan.scanned) $what (time limit). Tell the user the body search is " +
+            "incomplete; narrow with date_from/date_to, read:no, from: or subject: to reach older mails (these need no " +
+            "index). The user can repair the index in " +
+            "Windows Indexing Options (Outlook: Search > Search Tools > Indexing Status)."
+        }
     }
     $hint = Get-ThreadHint $sorted
     if ($hint) { $result['thread_hint'] = $hint }
@@ -1672,18 +1766,22 @@ $Tools = @(
     @{
         name = 'search_mail'
         description = 'Search mails with Outlook search syntax. Plain words: case-insensitive substring of subject, ' +
-            'sender and recipients, and the body through the Windows Search index (word prefix; several words = phrase). ' +
+            'sender and recipients, and the body through the Windows Search index (word prefix; several words = phrase; ' +
+            'without the index the newest mails are read for up to 20 s and the result says so in note). ' +
             'Narrow with from:, to:, cc:, subject:, body:, hasattachments:yes, read:no (unread); quote phrases ' +
             '(subject:"Offer list"); terms combine with AND. Example: from:ayse subject:"teklif" read:no.'
         annotations = New-ReadAnnotations 'Search mails'
         inputSchema = @{ type = 'object'; required = @('query'); properties = [ordered]@{
-            query              = @{ type = 'string'; description = 'Words and/or from:, to:, cc:, subject:, body:, hasattachments:yes, read:no.' }
+            query              = @{ type = 'string'; description = 'Words and/or from:, to:, cc:, subject:, body:, hasattachments:yes, read:no. ' +
+                'May be empty when date_from/date_to is given (all mails of that range).' }
             folder             = @{ type = 'string'; default = 'inbox' }
             include_subfolders = @{ type = 'boolean'; default = $false }
             fields             = @{ type = 'string'; enum = @('all', 'subject', 'from', 'body'); default = 'all' }
-            since_days         = @{ type = 'number' }
-            body_substring     = @{ type = 'boolean'; default = $false; description = 'Exact substring match in body. Very slow (minutes on large folders); use only if the ' +
-                'indexed search misses.' }
+            since_days         = @{ type = 'number'; description = 'Only mails received in the last N days.' }
+            date_from          = @{ type = 'string'; description = 'Only mails received from this local time on: yyyy-MM-dd or yyyy-MM-ddTHH:mm.' }
+            date_to            = @{ type = 'string'; description = 'Only mails received before this local time; a bare yyyy-MM-dd includes that day.' }
+            body_substring     = @{ type = 'boolean'; default = $false; description = 'Exact substring match in the body: reads the newest mails one by one ' +
+                'for up to 20 s (the result says how many). Use when the indexed search misses.' }
             limit              = @{ type = 'integer'; default = 20; maximum = 200 }
         } }
     }
